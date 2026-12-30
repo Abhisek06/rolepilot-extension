@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RP Companion",
-  "version": "1.9.1",
+  "version": "2.0.0",
   "description": "Browser companion extension.",
   "permissions": ["storage", "activeTab", "scripting", "tabs", "alarms"],
   "host_permissions": [
@@ -37,6 +37,10 @@
         "https://*.myworkdayjobs.com/*",
         "https://*.smartrecruiters.com/*",
         "https://*.recruitee.com/*",
+        "https://*.bamboohr.com/*",
+        "https://*.applytojob.com/*",
+        "https://*.workable.com/*",
+        "https://*.icims.com/*",
         "https://*.darwinbox.in/*",
         "https://*.sap.com/*",
         "https://*.successfactors.com/*",
@@ -45,10 +49,11 @@
         "https://www.naukri.com/*",
         "https://www.instahyre.com/*",
         "https://wellfound.com/*",
+        "https://cutshort.io/*",
         "https://*.indeed.com/*",
         "https://smartapply.indeed.com/*"
       ],
-      "js": ["content.js"],
+      "js": ["formAdapters.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

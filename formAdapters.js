@@ -1,0 +1,433 @@
+// Modular ATS & Job Portal Form Adapter Registry (14 Dedicated Form Skills + Shadow DOM Traversal)
+(function initFormAdapters() {
+  function collectOpenShadowRoots(startNode, out = [], depth = 0) {
+    if (!startNode || depth > 6) return out;
+    let walkerRoot = startNode;
+    if (startNode === document) {
+      walkerRoot = document.documentElement || document.body;
+    }
+    if (!walkerRoot || typeof walkerRoot.querySelectorAll !== 'function') return out;
+
+    // Fast path for LinkedIn #interop-outlet and common web-component hosts
+    if (startNode === document) {
+      const interop = document.getElementById('interop-outlet');
+      if (interop?.shadowRoot && !out.includes(interop.shadowRoot)) {
+        out.push(interop.shadowRoot);
+        collectOpenShadowRoots(interop.shadowRoot, out, depth + 1);
+      }
+    }
+
+    const allNodes = walkerRoot.querySelectorAll('*');
+    for (let i = 0; i < allNodes.length; i += 1) {
+      const node = allNodes[i];
+      if (node.id === 'rolepilot-shadow-ui-host') continue;
+      if (node.shadowRoot && !out.includes(node.shadowRoot)) {
+        out.push(node.shadowRoot);
+        collectOpenShadowRoots(node.shadowRoot, out, depth + 1);
+      }
+    }
+    return out;
+  }
+
+  function querySelectorAllDeep(root, selector) {
+    if (!root || !selector) return [];
+    const results = [];
+    const seen = new Set();
+
+    const pushMatches = (scope) => {
+      if (!scope || typeof scope.querySelectorAll !== 'function') return;
+      let list;
+      try {
+        list = scope.querySelectorAll(selector);
+      } catch {
+        return;
+      }
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!seen.has(item)) {
+          seen.add(item);
+          results.push(item);
+        }
+      }
+    };
+
+    pushMatches(root);
+    const shadowRoots = collectOpenShadowRoots(root);
+    for (const sr of shadowRoots) {
+      pushMatches(sr);
+    }
+    return results;
+  }
+
+  function querySelectorDeep(root, selector) {
+    const all = querySelectorAllDeep(root, selector);
+    return all.length > 0 ? all[0] : null;
+  }
+
+  // ==========================================================================
+  // 14 Dedicated ATS & Job Portal Form Skills
+  // ==========================================================================
+  const FORM_ADAPTERS = [
+    {
+      id: 'linkedin_easy_apply',
+      label: 'LinkedIn Easy Apply',
+      match: (host) => host.includes('linkedin.com'),
+      isModalScoped: true,
+      minInputsForForm: 0, // Resume & Review steps on LinkedIn Easy Apply can have 0 editable text inputs!
+      requiresTypeaheadClick: true,
+      modalSelectors:
+        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [data-test-modal][role="dialog"], .artdeco-modal[role="dialog"]',
+      isGenuineModal: (modalEl) => {
+        const cls = `${modalEl.className || ''} ${modalEl.getAttribute('data-test-modal-id') || ''}`;
+        if (/easy-apply/i.test(cls)) return true;
+        if (modalEl.querySelector('.jobs-easy-apply-content, [data-easy-apply-next-button]')) {
+          return true;
+        }
+        const heading = (
+          modalEl.querySelector('h1, h2, h3, [id*="jobs-apply-header" i]')?.textContent || ''
+        ).trim();
+        return /\b(apply\s+to|contact\s+info|resume|additional\s+questions|work\s+authorization|review\s+your\s+application|screening\s+questions)\b/i.test(
+          heading
+        );
+      },
+      nextButtonSelectors:
+        'button[aria-label*="Continue to next step" i], button[data-easy-apply-next-button], button[data-live-test-easy-apply-next-button], button[aria-label*="Review your application" i], button[data-live-test-easy-apply-review-button], footer button.artdeco-button--primary',
+      submitButtonSelectors:
+        'button[aria-label*="Submit application" i], button[data-live-test-easy-apply-submit-button]',
+      errorSelectors:
+        '.artdeco-inline-feedback--error, [data-test-form-element-error-messages], .fb-dash-form-element__error-field, [id*="-error"].artdeco-inline-feedback',
+      googleSsoSelectors:
+        'button[aria-label*="Continue with Google" i], [id*="google" i][role="button"], iframe[src*="accounts.google.com/gsi/button"]',
+    },
+    {
+      id: 'indeed_smartapply',
+      label: 'Indeed SmartApply',
+      match: (host, path) =>
+        host.includes('indeed.com') ||
+        host.startsWith('smartapply.') ||
+        path.includes('/indeedapply/'),
+      isModalScoped: false,
+      minInputsForForm: 0,
+      requiresTypeaheadClick: true,
+      formRootSelectors: '[class*="ia-SmartApply" i], [class*="ia-BasePage" i], main form, main',
+      nextButtonSelectors:
+        'button[data-testid="continue-button"], button.ia-continueButton, [data-testid*="continue" i] button',
+      submitButtonSelectors:
+        'button[data-testid*="submit-application" i], button[data-testid*="submit" i], button.ia-SubmitButton',
+      errorSelectors:
+        '[id*="errorText" i], [data-testid*="error" i], [class*="ia-Error" i], [role="alert"]',
+      googleSsoSelectors:
+        '#login-google-button, button[data-tn-element*="google" i], button[id*="google-login" i]',
+    },
+    {
+      id: 'naukri_apply',
+      label: 'Naukri Apply & Questionnaire',
+      match: (host) => host.includes('naukri.com'),
+      isModalScoped: false,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      modalSelectors: '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer" i]',
+      nextButtonSelectors: '.sendMsg, .chatbot_SendButton, button[class*="save" i]',
+      submitButtonSelectors: 'button[id*="submit" i], .sendMsg',
+      errorSelectors: '.err-msg, .erLbl, [class*="error" i]',
+      googleSsoSelectors:
+        '.google-text, [class*="googleSignIn" i], button[class*="google" i], a[class*="google" i]',
+    },
+    {
+      id: 'greenhouse',
+      label: 'Greenhouse ATS',
+      match: (host, _path, doc) =>
+        host.includes('greenhouse.io') ||
+        Boolean(doc.querySelector('#application_form, #grnhse_app, form[action*="greenhouse"]')),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      supportsSelect2: true,
+      formRootSelectors: '#application_form, #application-form, #grnhse_app, main form',
+      nextButtonSelectors: 'button[data-testid*="next" i]',
+      submitButtonSelectors:
+        '#submit_app, input#submit_app, button#submit_app, form#application-form button[type="submit"], #application_form button[type="submit"]',
+      errorSelectors:
+        '.field-error, .error-message, [class*="error-message" i], [id*="-error" i], .select2-container.field-with-errors',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'lever',
+      label: 'Lever ATS',
+      match: (host, _path, doc) =>
+        host.includes('lever.co') ||
+        Boolean(doc.querySelector('form#application-form[action*="lever"], .posting-apply')),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      formRootSelectors: 'form#application-form, .section-wrapper.application-form, main form',
+      nextButtonSelectors: '',
+      submitButtonSelectors:
+        'button#btn-submit, button.postings-btn[type="submit"], form#application-form button[type="submit"]',
+      errorSelectors: '.error-message, .application-error, [class*="error" i]',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'ashby',
+      label: 'Ashby ATS',
+      match: (host, _path, doc) =>
+        host.includes('ashbyhq.com') || Boolean(doc.querySelector('[class*="ashby-application" i]')),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      formRootSelectors: '[class*="ashby-application" i], main form, main',
+      nextButtonSelectors: '',
+      submitButtonSelectors:
+        'button[type="submit"], button[class*="submit" i]',
+      errorSelectors: '[class*="error" i], [role="alert"]',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'workday',
+      label: 'Workday Recruiting',
+      match: (host, _path, doc) =>
+        host.includes('myworkdayjobs.com') ||
+        host.includes('myworkdaysite.com') ||
+        Boolean(doc.querySelector('[data-automation-id="applyModal"], [data-automation-id="bottom-navigation-next-button"]')),
+      isModalScoped: false,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      supportsListboxButtons: true,
+      modalSelectors: '[data-automation-id="applyModal"]',
+      formRootSelectors: '[data-automation-id="applyFlowPage"], main',
+      nextButtonSelectors:
+        'button[data-automation-id="bottom-navigation-next-button"]',
+      submitButtonSelectors:
+        'button[data-automation-id="bottom-navigation-next-button"]',
+      errorSelectors:
+        '[data-automation-id="errorHeading"], [data-automation-id*="errorMessage" i], [data-automation-id*="error" i]',
+      googleSsoSelectors:
+        'button[data-automation-id*="google" i], a[href*="accounts.google.com"]',
+    },
+    {
+      id: 'smartrecruiters',
+      label: 'SmartRecruiters OneClick',
+      match: (host, _path, doc) =>
+        host.includes('smartrecruiters.com') ||
+        Boolean(doc.querySelector('oc-application-form, #st-apply')),
+      isModalScoped: false,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      formRootSelectors: 'oc-application-form, [data-test="application-form"], main',
+      nextButtonSelectors:
+        'button[data-test="footer-next"], [data-test*="next" i] button, button[data-test*="continue" i]',
+      submitButtonSelectors:
+        'button[data-test="footer-submit"], [data-test*="submit" i] button',
+      errorSelectors: '[data-test*="error" i], .oc-error, [role="alert"]',
+      googleSsoSelectors:
+        'button[data-test*="google" i], a[href*="google"][class*="social" i]',
+    },
+    {
+      id: 'sap_successfactors',
+      label: 'SAP SuccessFactors',
+      match: (host, path) =>
+        host.includes('successfactors.') ||
+        host.includes('sap.com') ||
+        path.includes('/talentcommunity/apply/'),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      formRootSelectors: 'form[name*="career" i], form[id*="rcm" i], main form, main',
+      nextButtonSelectors: 'button[id*="next" i], a[id*="next" i]',
+      submitButtonSelectors:
+        'button#anchor_apply, input#anchor_apply, a.rcmSaveButton, button[id*="apply" i][type="submit"]',
+      errorSelectors: '.rcmError, .errorMessage, [role="alert"], [class*="error" i]',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'icims',
+      label: 'iCIMS Career Portal',
+      match: (host, _path, doc) =>
+        host.includes('icims.com') || Boolean(doc.querySelector('.iCIMS_MainWrapper, #icims_content_iframe')),
+      isModalScoped: false,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      supportsSelect2: true,
+      formRootSelectors: '.iCIMS_MainWrapper form, .iCIMS_MainWrapper, main form',
+      nextButtonSelectors: 'input.iCIMS_PrimaryButton[value*="Next" i], button.iCIMS_PrimaryButton',
+      submitButtonSelectors:
+        'input.iCIMS_PrimaryButton[value*="Submit" i], button.iCIMS_PrimaryButton[type="submit"]',
+      errorSelectors: '.iCIMS_ErrorMessage, .iCIMS_FieldError, [role="alert"]',
+      googleSsoSelectors:
+        'a.iCIMS_SocialLoginButton[href*="google" i], a[title*="Google" i][href*="oauth" i]',
+    },
+    {
+      id: 'workable',
+      label: 'Workable ATS',
+      match: (host, _path, doc) =>
+        host.includes('workable.com') ||
+        Boolean(doc.querySelector('form[data-ui="application-form"], [data-ui="application-form-tab"]')),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      formRootSelectors: 'form[data-ui="application-form"], main form, main',
+      nextButtonSelectors: '',
+      submitButtonSelectors:
+        'button[data-ui="application-form-submit"], form[data-ui="application-form"] button[type="submit"]',
+      errorSelectors: '[data-ui*="error" i], [role="alert"], [class*="error" i]',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'bamboohr_recruitee_jazzhr',
+      label: 'BambooHR / Recruitee / JazzHR',
+      match: (host) =>
+        host.includes('bamboohr.com') ||
+        host.includes('recruitee.com') ||
+        host.includes('applytojob.com'),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      supportsListboxButtons: true,
+      formRootSelectors: '#application-form, form[action*="apply" i], main form, main',
+      nextButtonSelectors: '',
+      submitButtonSelectors:
+        'button[type="submit"], input[type="submit"], button.fab-Button--primary',
+      errorSelectors: '.fab-InputError, .resumator-error, [role="alert"], [class*="error" i]',
+      googleSsoSelectors: '',
+    },
+    {
+      id: 'startup_google_sso_portals',
+      label: 'Instahyre / Wellfound / Cutshort / Hirist',
+      match: (host) =>
+        host.includes('instahyre.com') ||
+        host.includes('wellfound.com') ||
+        host.includes('cutshort.io') ||
+        host.includes('hirist.') ||
+        host.includes('glassdoor.'),
+      isModalScoped: true,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      modalSelectors: '[role="dialog"], .modal-dialog, .ReactModal__Content',
+      formRootSelectors: '[role="dialog"], form, main',
+      nextButtonSelectors: 'button[data-test*="next" i]',
+      submitButtonSelectors:
+        '#apply-btn, button[data-test*="JobApplicationModal--SubmitButton" i], [role="dialog"] button[type="submit"]',
+      errorSelectors: '[role="alert"], .error, [class*="error" i]',
+      googleSsoSelectors:
+        'a[href*="/accounts/google/login"], a[href*="/auth/google"], button[data-test*="google" i], [class*="google-login" i], [id*="google-signin" i]',
+    },
+    {
+      id: 'enterprise_and_generic',
+      label: 'Enterprise & Custom Career Form',
+      match: () => true,
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      supportsSelect2: true,
+      supportsListboxButtons: true,
+      modalSelectors:
+        '[role="dialog"][aria-label*="apply" i], [role="dialog"][aria-labelledby*="apply" i], [class*="apply-modal" i], [class*="applyModal" i]',
+      formRootSelectors:
+        '#application_form, #application-form, form[action*="apply" i], form[id*="apply" i], form[id*="application" i], main form',
+      nextButtonSelectors: '',
+      submitButtonSelectors: '',
+      errorSelectors: '[role="alert"], .error, .error-message, .field-error, .invalid-feedback',
+      googleSsoSelectors: '',
+    },
+  ];
+
+  function resolveActiveAdapter() {
+    const host = (window.location.hostname || '').toLowerCase();
+    const path = (window.location.pathname || '').toLowerCase();
+    for (const adapter of FORM_ADAPTERS) {
+      try {
+        if (adapter.match(host, path, document)) {
+          return adapter;
+        }
+      } catch {
+        // ignore matcher error
+      }
+    }
+    return FORM_ADAPTERS[FORM_ADAPTERS.length - 1];
+  }
+
+  function findGoogleSsoButton(root, isElementVisible, isButtonDisabled, extractTextsFn) {
+    const adapter = resolveActiveAdapter();
+    const selectors = [
+      adapter?.googleSsoSelectors || '',
+      'a[href*="accounts.google.com/o/oauth2"]',
+      'a[href*="/auth/google"]',
+      'a[href*="/oauth2/authorization/google"]',
+      'a[href*="/accounts/google/login"]',
+      'button[data-provider="google"]',
+      '[data-testid*="google-login" i]',
+      '[data-testid*="google-signin" i]',
+      '#login-google-button',
+      '.gsi-material-button',
+      'button[aria-label*="Continue with Google" i]',
+      'button[aria-label*="Sign in with Google" i]',
+      'a[aria-label*="Continue with Google" i]',
+      'a[aria-label*="Sign in with Google" i]',
+      'button',
+      'a[href]',
+      '[role="button"]',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const nodes = querySelectorAllDeep(root || document, selectors);
+    const explicitGooglePhrase =
+      /^(continue\s+with\s+google|sign\s*in\s+with\s+google|log\s*in\s+with\s+google|sign\s*up\s+with\s+google|login\s+via\s+google|sign\s*in\s+using\s+google|google\s+sign\s*in)$/i;
+
+    for (const el of nodes) {
+      if (!isElementVisible(el) || isButtonDisabled(el)) continue;
+      if (el.closest?.('footer, [role="contentinfo"]')) continue;
+
+      const href = String(el.getAttribute?.('href') || '').toLowerCase();
+      const texts = extractTextsFn(el);
+      const joined = texts.join(' ').trim();
+      if (/share|play\s+store|google\s+play|google\s+maps|translate|calendar/i.test(`${joined} ${href}`)) {
+        continue;
+      }
+
+      if (
+        href.includes('accounts.google.com/o/oauth2') ||
+        href.includes('/auth/google') ||
+        href.includes('/oauth2/authorization/google') ||
+        href.includes('/accounts/google/login')
+      ) {
+        return el;
+      }
+
+      if (texts.some((t) => explicitGooglePhrase.test(t.trim()))) {
+        return el;
+      }
+
+      // Social login row where button simply says "Google" next to a Google icon inside a login container
+      if (
+        texts.some((t) => /^google$/i.test(t.trim())) &&
+        Boolean(
+          el.closest?.(
+            '[class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="auth" i], [class*="sso" i], [class*="social" i], [role="dialog"], form'
+          )
+        )
+      ) {
+        return el;
+      }
+    }
+
+    // Check embedded Google Identity Services Sign-In button iframe
+    const gsiIframe = querySelectorAllDeep(
+      root || document,
+      'iframe[src*="accounts.google.com/gsi/button"], #credential_picker_container iframe'
+    ).find((f) => isElementVisible(f));
+    if (gsiIframe) {
+      return gsiIframe;
+    }
+
+    return null;
+  }
+
+  window.__RP_FORM_ADAPTERS__ = {
+    FORM_ADAPTERS,
+    querySelectorAllDeep,
+    querySelectorDeep,
+    resolveActiveAdapter,
+    findGoogleSsoButton,
+  };
+})();

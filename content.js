@@ -1,9 +1,47 @@
-// Companion Content Script v1.9.1
-if (!window.__ROLEPILOT_CONTENT_V191__) {
-  window.__ROLEPILOT_CONTENT_V191__ = true;
+// Companion Content Script v2.0.0
+if (!window.__ROLEPILOT_CONTENT_V200__) {
+  window.__ROLEPILOT_CONTENT_V200__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
+
+  function queryAllDeep(root, selector) {
+    if (window.__RP_FORM_ADAPTERS__?.querySelectorAllDeep) {
+      return window.__RP_FORM_ADAPTERS__.querySelectorAllDeep(root || document, selector);
+    }
+    try {
+      return Array.from((root || document).querySelectorAll(selector));
+    } catch {
+      return [];
+    }
+  }
+
+  function queryOneDeep(root, selector) {
+    if (window.__RP_FORM_ADAPTERS__?.querySelectorDeep) {
+      return window.__RP_FORM_ADAPTERS__.querySelectorDeep(root || document, selector);
+    }
+    const all = queryAllDeep(root, selector);
+    return all.length > 0 ? all[0] : null;
+  }
+
+  function getActiveAdapter() {
+    if (window.__RP_FORM_ADAPTERS__?.resolveActiveAdapter) {
+      return window.__RP_FORM_ADAPTERS__.resolveActiveAdapter();
+    }
+    return { id: 'enterprise_and_generic', minInputsForForm: 2, requiresTypeaheadClick: true };
+  }
+
+  function findGoogleSsoButtonOnPage(root = document) {
+    if (window.__RP_FORM_ADAPTERS__?.findGoogleSsoButton) {
+      return window.__RP_FORM_ADAPTERS__.findGoogleSsoButton(
+        root,
+        isElementVisible,
+        isButtonDisabled,
+        extractCleanButtonTexts
+      );
+    }
+    return null;
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -598,13 +636,20 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     return null;
   }
 
+  function queryRootForElement(el) {
+    const rn = el?.getRootNode?.();
+    return rn && typeof rn.querySelector === 'function' ? rn : document;
+  }
+
   function findAssociatedLabelElement(el) {
     if (!el) return null;
-    const wrapping = el.closest('label');
+    const wrapping = el.closest?.('label');
     if (wrapping) return wrapping;
     if (el.id) {
       try {
-        const linked = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const localRoot = queryRootForElement(el);
+        const sel = `label[for="${CSS.escape(el.id)}"]`;
+        const linked = localRoot.querySelector(sel) || queryOneDeep(document, sel);
         if (linked) return linked;
       } catch {
         // ignore invalid selector
@@ -622,12 +667,14 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     if (isElementVisible(el)) return true;
     const lbl = findAssociatedLabelElement(el);
     if (lbl && isElementVisible(lbl)) return true;
-    if (
-      (el.type === 'radio' || el.type === 'checkbox') &&
-      el.parentElement &&
-      isElementVisible(el.parentElement)
-    ) {
-      return true;
+    if (el.type === 'radio' || el.type === 'checkbox' || el.tagName === 'SELECT') {
+      const wrapper =
+        el.closest?.(
+          '.field, .application-field, .form-group, .fb-dash-form-element, fieldset, [role="radiogroup"], [class*="select" i], [class*="checkbox" i], [class*="radio" i]'
+        ) || el.parentElement;
+      if (wrapper && isElementVisible(wrapper)) {
+        return true;
+      }
     }
     return false;
   }
@@ -656,7 +703,70 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     return true;
   }
 
-  function collectVisibleFormErrors(root = document) {
+  function extractNearestFieldError(el) {
+    if (!el) return '';
+    const localRoot = queryRootForElement(el);
+
+    const errId = el.getAttribute?.('aria-errormessage') || '';
+    if (errId) {
+      const target =
+        (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(errId) : null) ||
+        document.getElementById(errId);
+      const t = (target?.innerText || target?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) return t.slice(0, 200);
+    }
+
+    const descBy = el.getAttribute?.('aria-describedby') || '';
+    if (descBy) {
+      for (const id of descBy.split(/\s+/).filter(Boolean)) {
+        const node =
+          (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(id) : null) ||
+          document.getElementById(id);
+        if (!node || !isElementVisible(node)) continue;
+        const clsAndId = `${node.id || ''} ${node.className || ''} ${node.getAttribute('role') || ''}`;
+        if (/\b(error|invalid|alert|feedback--error)\b/i.test(clsAndId)) {
+          const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t) return t.slice(0, 200);
+        }
+      }
+    }
+
+    const container = el.closest?.(
+      '.fb-dash-form-element, .artdeco-text-input--container, .field, .application-field, .form-group, [data-automation-id*="formField" i], fieldset, [class*="field" i], [class*="question" i]'
+    );
+    if (container) {
+      const adapter = getActiveAdapter();
+      const errSel = [
+        adapter?.errorSelectors || '',
+        '.artdeco-inline-feedback--error',
+        '[data-test-form-element-error-messages]',
+        '.field-error',
+        '.error-message',
+        '.invalid-feedback',
+        '[role="alert"]',
+        '[class*="error-msg" i]',
+        '[class*="errorMessage" i]',
+        '[class*="fieldError" i]',
+        '[data-automation-id*="error" i]',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      const errNode = queryAllDeep(container, errSel).find((n) => isElementVisible(n));
+      if (errNode) {
+        const t = (errNode.innerText || errNode.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t && t.length <= 220) return t;
+      }
+    }
+
+    if (el.getAttribute?.('aria-invalid') === 'true' && el.validationMessage) {
+      return String(el.validationMessage).slice(0, 200);
+    }
+    return '';
+  }
+
+  function collectVisibleFormErrors(root = document, options = {}) {
+    const { includeHtml5Invalid = false } = options;
+    const adapter = getActiveAdapter();
     const errors = [];
     const seen = new Set();
 
@@ -669,36 +779,66 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       errors.push(clean);
     };
 
-    // 1. HTML5 native :invalid (including hidden styled radios/checkboxes whose labels are visible) or aria-invalid="true"
-    const invalidFields = root.querySelectorAll(
-      'input:invalid, select:invalid, textarea:invalid, [aria-invalid="true"]'
-    );
+    // 1. aria-invalid="true" (and HTML5 :invalid ONLY after clicking Next/Submit when includeHtml5Invalid is true!)
+    const invalidSel = includeHtml5Invalid
+      ? 'input:invalid, select:invalid, textarea:invalid, [aria-invalid="true"]'
+      : '[aria-invalid="true"]';
+    const invalidFields = queryAllDeep(root, invalidSel);
     for (const el of invalidFields) {
-      if (!isControlOrLabelVisible(el)) continue;
+      if (isNonApplicationChromeControl(el) || !isControlOrLabelVisible(el)) continue;
       const lbl = getCleanFieldLabel(el) || el.name || 'Required field';
-      const nativeMsg = el.validationMessage || 'Invalid or required value';
-      pushErr(`${lbl}: ${nativeMsg}`);
+      const inlineMsg = extractNearestFieldError(el) || el.validationMessage || 'Invalid or required value';
+      pushErr(`${lbl}: ${inlineMsg}`);
     }
 
-    // 2. Visible error banners & inline field error messages
-    const errNodes = root.querySelectorAll(
-      '[role="alert"], .error, .error-message, .field-error, .invalid-feedback, .form-error, .has-error, .field-with-errors, [class*="error-msg" i], [class*="errorMessage" i], [class*="fieldError" i], [class*="input-error" i], [id*="error" i], [data-automation-id*="error" i]'
-    );
+    // 2. Visible ATS adapter error banners & inline field error messages (across Light + Shadow DOM)
+    const errSelector = [
+      adapter?.errorSelectors || '',
+      '[role="alert"]',
+      '.artdeco-inline-feedback--error',
+      '[data-test-form-element-error-messages]',
+      '.error',
+      '.error-message',
+      '.field-error',
+      '.invalid-feedback',
+      '.form-error',
+      '.has-error',
+      '.field-with-errors',
+      '[class*="error-msg" i]',
+      '[class*="errorMessage" i]',
+      '[class*="fieldError" i]',
+      '[class*="input-error" i]',
+      '[id*="-error" i]',
+      '[data-automation-id*="error" i]',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const errNodes = queryAllDeep(root, errSelector);
     for (const node of errNodes) {
       if (!isElementVisible(node)) continue;
       // Avoid grabbing an entire <form class="has-error"> container's full innerText
-      if (node.querySelectorAll('input, select, textarea').length > 3) continue;
+      if (queryAllDeep(node, 'input, select, textarea').length > 3) continue;
       const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
       if (!txt) continue;
       if (/^(job alert|create alert|saved|cookie)/i.test(txt)) continue;
       pushErr(txt);
     }
 
-    return errors.slice(0, 12);
+    return errors.slice(0, 14);
   }
 
   function detectPositiveSubmissionConfirmation(beforeUrl = '', beforeInputCount = 0) {
-    const text = (document.body?.innerText || '').slice(0, 8000).toLowerCase();
+    const shadowDialogsText = queryAllDeep(
+      document,
+      '[role="dialog"], [aria-modal="true"], .artdeco-modal'
+    )
+      .filter((d) => isElementVisible(d))
+      .map((d) => d.innerText || d.textContent || '')
+      .join(' ');
+    const text = `${document.body?.innerText || ''} ${shadowDialogsText}`
+      .slice(0, 9500)
+      .toLowerCase();
     const explicitPhrases = [
       'thank you for applying',
       'thanks for applying',
@@ -736,18 +876,19 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
     const host = window.location.hostname.toLowerCase();
     if (host.includes('naukri.com')) {
-      const appliedSpan = document.querySelector('.already-applied, #already-applied');
+      const appliedSpan = queryOneDeep(document, '.already-applied, #already-applied');
       if (appliedSpan && isElementVisible(appliedSpan)) return true;
     }
     if (host.includes('linkedin.com')) {
-      const liApplied = Array.from(
-        document.querySelectorAll(
-          '.jobs-s-apply .artdeco-inline-feedback--success, .jobs-unified-top-card .artdeco-inline-feedback--success, [data-test-modal-id="easy-apply-modal"] h2, [role="dialog"] h2, [role="dialog"] h3'
-        )
+      const liApplied = queryAllDeep(
+        document,
+        '.jobs-s-apply .artdeco-inline-feedback--success, .jobs-unified-top-card .artdeco-inline-feedback--success, [data-test-modal-id="easy-apply-modal"] h2, [data-test-modal-id="easy-apply-modal"] h3, .artdeco-modal h2, .artdeco-modal h3, [role="dialog"] h2, [role="dialog"] h3'
       ).some(
         (el) =>
           isElementVisible(el) &&
-          /\b(applied\b|application sent\b)/i.test((el.textContent || '').trim())
+          /\b(applied\b|application sent\b|your application was sent\b)/i.test(
+            (el.textContent || '').trim()
+          )
       );
       if (liApplied) return true;
     }
@@ -763,7 +904,8 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       if (detectPositiveSubmissionConfirmation() || detectRecruiterEmailPopup()) {
         return;
       }
-      const busyIndicator = document.querySelector(
+      const busyIndicator = queryOneDeep(
+        document,
         '[aria-busy="true"], button[disabled] [class*="spinner" i], [class*="loading" i], [class*="submitting" i]'
       );
       if (!busyIndicator || !isElementVisible(busyIndicator)) {
@@ -797,6 +939,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           : meta.el.getAttribute('aria-checked') === 'true';
       return isChecked ? 'true' : 'false';
     }
+    if (meta.kind === 'listbox_button' && meta.el) {
+      return getListboxButtonCurrentValue(meta.el);
+    }
     if (meta.el) {
       if (meta.el.tagName === 'SELECT') {
         const idx = meta.el.selectedIndex;
@@ -808,12 +953,22 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   function snapshotPageForAi(root = document, beforeUrl = '', taggedFieldMap = null) {
-    const searchScope = root && root !== document ? [root, document] : [document];
+    const isModalScope =
+      root &&
+      root !== document &&
+      Boolean(
+        root.matches?.(
+          '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, [data-automation-id="applyModal"]'
+        )
+      );
+    const searchScope =
+      root && root !== document ? (isModalScope ? [root] : [root, document]) : [document];
     const seenEls = new Set();
     const rawInteractive = [];
 
     for (const scope of searchScope) {
-      const nodes = scope.querySelectorAll(
+      const nodes = queryAllDeep(
+        scope,
         'button, input[type="submit"], input[type="button"], a[href], [role="button"]'
       );
       for (const el of nodes) {
@@ -822,7 +977,16 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (!isElementVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') {
           continue;
         }
-        if (el.closest('nav, footer, [role="navigation"], [role="contentinfo"]')) {
+        if (el.closest?.('nav, [role="navigation"]')) {
+          continue;
+        }
+        const footerEl = el.closest?.('footer, [role="contentinfo"]');
+        if (
+          footerEl &&
+          !footerEl.closest?.(
+            '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
+          )
+        ) {
           continue;
         }
         if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) {
@@ -844,9 +1008,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         const text = (
           el.innerText ||
           el.value ||
-          el.getAttribute('aria-label') ||
+          el.getAttribute?.('aria-label') ||
           el.textContent ||
-          el.getAttribute('title') ||
+          el.getAttribute?.('title') ||
           ''
         )
           .replace(/\s+/g, ' ')
@@ -858,7 +1022,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (ctaPriorityRegex.test(text)) priority += 100;
         if (nearMainHeading) priority += 45;
         if (el.tagName === 'BUTTON' || el.tagName === 'INPUT') priority += 30;
-        if ((el.getAttribute('type') || '').toLowerCase() === 'submit') priority += 50;
+        if ((el.getAttribute?.('type') || '').toLowerCase() === 'submit') priority += 50;
         if (/^(edit|change|remove|delete|cancel|back|save|share)$/i.test(text)) priority -= 40;
         return { el, text, priority, idx, docTopPx, nearMainHeading };
       })
@@ -884,18 +1048,17 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         btnId,
         text: item.text,
         tag: item.el.tagName,
-        type: item.el.getAttribute('type') || '',
-        href: (item.el.getAttribute('href') || '').slice(0, 140),
+        type: item.el.getAttribute?.('type') || '',
+        href: (item.el.getAttribute?.('href') || '').slice(0, 140),
         docTopPx: item.docTopPx,
         nearMainHeading: item.nearMainHeading,
       });
       if (buttons.length >= 36) break;
     }
 
-    const modals = Array.from(
-      document.querySelectorAll(
-        '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="popup" i]'
-      )
+    const modals = queryAllDeep(
+      document,
+      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .artdeco-modal, .modal, [class*="modal" i], [class*="popup" i]'
     ).filter((m) => isElementVisible(m));
     const modalText = modals
       .map((m) => (m.innerText || '').replace(/\s+/g, ' ').trim())
@@ -927,6 +1090,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           label: meta.label,
           options: Array.isArray(meta.options) ? meta.options.slice(0, 25) : [],
           currentValue: getTaggedControlCurrentValue(meta),
+          fieldError: extractNearestFieldError(refEl),
           validationMessage: refEl.validationMessage || '',
         });
       }
@@ -937,9 +1101,10 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       payload: {
         beforeUrl,
         currentUrl: window.location.href,
+        atsAdapter: getActiveAdapter()?.id || 'generic',
         visibleFormInputsCount: countVisibleFormInputs(root),
         buttons,
-        errors: collectVisibleFormErrors(root),
+        errors: collectVisibleFormErrors(root, { includeHtml5Invalid: true }),
         modalText,
         pageSnippet,
         detectedEmails,
@@ -949,7 +1114,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   // ============================================================================
-  // 3. Field Helpers, Date Normalizer, Radio/Consent/Combobox Drivers & Resume PDF
+  // 3. Field Helpers, Date Normalizer, Radio/Consent/Combobox/Listbox/Typeahead Drivers
   // ============================================================================
   function normalizeQuestionKey(str) {
     return String(str || '')
@@ -1014,7 +1179,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       return inputType === 'month' ? `${yyyy}-${mm}` : `${yyyy}-${mm}-${dd}`;
     }
 
-    // Already YYYY-MM-DD or YYYY-MM
     const isoFull = s.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/);
     if (isoFull) {
       const yyyy = isoFull[1];
@@ -1023,7 +1187,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       return inputType === 'month' ? `${yyyy}-${mm}` : `${yyyy}-${mm}-${dd}`;
     }
 
-    // "Jun 2022", "June 2022", "15 Jun 2022"
     const namedMonth = s.match(
       /^(?:(\d{1,2})[\s/-]+)?([a-zA-Z]{3,9})[\s,/-]+(\d{4})$/
     );
@@ -1036,7 +1199,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       }
     }
 
-    // "MM/YYYY" or "DD/MM/YYYY"
     const slashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})?[/-]?(\d{4})$/);
     if (slashMatch) {
       const yyyy = slashMatch[3];
@@ -1056,7 +1218,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       return inputType === 'month' ? `${yyyy}-${mm}` : `${yyyy}-${mm}-${dd}`;
     }
 
-    // Bare year "2022"
     if (/^\d{4}$/.test(s)) {
       return inputType === 'month' ? `${s}-01` : `${s}-01-01`;
     }
@@ -1082,6 +1243,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     const lower = trimmed.toLowerCase();
     const out = [trimmed];
     const headCity = lower.split(/[,•|/(-]/)[0].trim();
+    if (headCity && headCity !== lower && !out.some((x) => x.toLowerCase() === headCity)) {
+      out.push(headCity);
+    }
     const variants = CITY_SYNONYM_VARIANTS[lower] || CITY_SYNONYM_VARIANTS[headCity] || [];
     for (const v of variants) {
       if (!out.some((x) => x.toLowerCase() === v)) out.push(v);
@@ -1104,7 +1268,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   function setReactSafeValue(input, value, fieldLabel = '') {
     if (!input || value === undefined || value === null || String(value) === '') return false;
     try {
-      input.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      input.scrollIntoView?.({ block: 'center', behavior: 'instant' });
     } catch {
       // ignore
     }
@@ -1144,7 +1308,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (matchedOpt) break;
       }
 
-      // Automatic "Other" / "Not Listed" fallback when candidate's University / College is absent from dropdown!
       const combinedLabel = `${fieldLabel} ${getFieldDescriptor(input)}`;
       if (!matchedOpt && isUniversityOrCollegeField(combinedLabel)) {
         matchedOpt =
@@ -1163,21 +1326,23 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         ? window.HTMLTextAreaElement.prototype
         : window.HTMLInputElement.prototype;
     const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    input.focus?.();
     if (nativeSetter) {
       nativeSetter.call(input, strVal);
     } else {
       input.value = strVal;
     }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: strVal }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    input.dispatchEvent(new Event('blur', { bubbles: true }));
+    if (!shouldCheckTypeahead(input, fieldLabel)) {
+      input.dispatchEvent(new Event('blur', { bubbles: true }));
+    }
     return Boolean(input.value || strVal);
   }
 
   function isConsentOrAgreementQuestion(questionText = '') {
     const q = String(questionText || '').toLowerCase();
     if (!q) return false;
-    // Exclude non-consent questions like visa sponsorship, disability, relatives, relocation
     if (
       /\b(visa|sponsorship|relocat|disability|veteran|gender|race|ethnic|hispanic|relative|non-compete|convicted|felony|criminal|previously worked|former employee)\b/i.test(
         q
@@ -1284,35 +1449,294 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   function getVisiblePopupOptions() {
-    const nodes = Array.from(
-      document.querySelectorAll(
-        '[role="listbox"] [role="option"], [role="option"], [id*="react-select" i][id*="-option-"], .select__option, [class*="select__option" i], ul[role="menu"] li[role="menuitem"]'
-      )
+    const nodes = queryAllDeep(
+      document,
+      '[role="listbox"] [role="option"], [role="option"], .basic-typeahead__selectable, [class*="basic-typeahead" i] [role="option"], [class*="typeahead-result" i], .select2-results__option, .MuiMenuItem-root, [data-automation-id="promptOption"], [id*="react-select" i][id*="-option-"], .select__option, [class*="select__option" i], ul[role="menu"] li[role="menuitem"]'
     ).filter((n) => {
       if (!isElementVisible(n)) return false;
+      if (n.getAttribute?.('aria-disabled') === 'true') return false;
       const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!t || /^(no\s+options|no\s+results|no\s+matches|loading)/i.test(t)) return false;
+      if (
+        !t ||
+        /^(no\s+options|no\s+results|no\s+matches|loading|searching|type\s+to\s+search)/i.test(t)
+      ) {
+        return false;
+      }
       return true;
     });
     return nodes;
+  }
+
+  function findBestPopupOptionMatch(optNodes, targetValue, combinedDesc = '') {
+    if (!Array.isArray(optNodes) || optNodes.length === 0) return null;
+    const candidateTargets = expandTargetWithCitySynonyms(targetValue);
+
+    for (const cand of candidateTargets) {
+      const q = String(cand || '').toLowerCase().trim();
+      if (!q) continue;
+      const exact = optNodes.find(
+        (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() === q
+      );
+      if (exact) return exact;
+      const prefix = optNodes.find((n) =>
+        (n.innerText || n.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase()
+          .startsWith(q)
+      );
+      if (prefix) return prefix;
+      const partial = optNodes.find((n) => {
+        const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        return t && (t.includes(q) || (t.length >= 3 && q.includes(t)));
+      });
+      if (partial) return partial;
+    }
+
+    if (isUniversityOrCollegeField(combinedDesc)) {
+      const otherHit =
+        optNodes.find((n) =>
+          OTHER_UNIVERSITY_OPTION_REGEX.test(
+            (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
+          )
+        ) ||
+        optNodes.find((n) =>
+          /\b(other|not\s+listed|unlisted)\b/i.test(
+            (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
+          )
+        );
+      if (otherHit) return otherHit;
+    }
+
+    return null;
+  }
+
+  function shouldCheckTypeahead(el, fieldLabel = '') {
+    if (!el || el.tagName !== 'INPUT') return false;
+    const type = (el.type || 'text').toLowerCase();
+    if (type !== 'text' && type !== 'search') return false;
+    const ariaAuto = (el.getAttribute('aria-autocomplete') || '').toLowerCase();
+    if (ariaAuto === 'list' || ariaAuto === 'both') return true;
+    if (
+      el.getAttribute('role') === 'combobox' ||
+      el.getAttribute('aria-controls') ||
+      el.getAttribute('aria-owns') ||
+      el.getAttribute('list')
+    ) {
+      return true;
+    }
+    const clsAndAttr = `${el.className || ''} ${el.id || ''} ${el.getAttribute('data-automation-id') || ''}`;
+    if (/\b(typeahead|autocomplete|autosuggest|location-typeahead|searchBox|prompt)\b/i.test(clsAndAttr)) {
+      return true;
+    }
+    const adapter = getActiveAdapter();
+    if (
+      adapter?.requiresTypeaheadClick &&
+      /\b(location|city|town|country|university|college|school|institution|employer|company)\b/i.test(
+        `${fieldLabel} ${getFieldDescriptor(el)}`
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function tryClickTypeaheadSuggestion(inputEl, typedValue, fieldLabel = '') {
+    if (!inputEl || !typedValue) return false;
+    try {
+      inputEl.focus?.();
+      inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(typedValue) }));
+      inputEl.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true })
+      );
+    } catch {
+      // ignore
+    }
+
+    let optNodes = [];
+    for (const waitMs of [240, 360]) {
+      await sleep(waitMs);
+      optNodes = getVisiblePopupOptions();
+      if (optNodes.length > 0) break;
+    }
+
+    // If no dropdown menu appeared, this is a regular plain-text input — blur cleanly and keep typed value
+    if (optNodes.length === 0) {
+      inputEl.dispatchEvent(new Event('blur', { bubbles: true }));
+      return true;
+    }
+
+    const combinedDesc = `${fieldLabel} ${getFieldDescriptor(inputEl)}`;
+    let pickNode = findBestPopupOptionMatch(optNodes, typedValue, combinedDesc);
+
+    // If user typed "Bengaluru, Karnataka" and dropdown queried full string without match, retry typing just head token ("Bengaluru")
+    if (!pickNode && String(typedValue).includes(',')) {
+      const headToken = String(typedValue).split(',')[0].trim();
+      if (headToken.length >= 2) {
+        typeIntoComboboxInput(inputEl, headToken);
+        await sleep(380);
+        optNodes = getVisiblePopupOptions();
+        pickNode = findBestPopupOptionMatch(optNodes, headToken, combinedDesc);
+      }
+    }
+
+    // If still no match on a University/College typeahead, type "Other" and click the "Other" suggestion
+    if (!pickNode && isUniversityOrCollegeField(combinedDesc)) {
+      typeIntoComboboxInput(inputEl, 'Other');
+      await sleep(380);
+      optNodes = getVisiblePopupOptions();
+      pickNode = findBestPopupOptionMatch(optNodes, 'Other', combinedDesc);
+    }
+
+    if (pickNode) {
+      dispatchHumanClick(pickNode);
+      await sleep(160);
+      return true;
+    }
+
+    inputEl.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    inputEl.dispatchEvent(new Event('blur', { bubbles: true }));
+    return false;
+  }
+
+  function getListboxButtonCurrentValue(lbEl) {
+    if (!lbEl) return '';
+    if (lbEl.classList?.contains('select2-container')) {
+      const rendered = lbEl.querySelector(
+        '.select2-selection__rendered, .select2-chosen'
+      );
+      return (rendered?.textContent || '').replace(/^[×x]\s*/i, '').replace(/\s+/g, ' ').trim();
+    }
+    return (lbEl.innerText || lbEl.textContent || lbEl.getAttribute('value') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+  }
+
+  async function readListboxButtonOptions(lbEl) {
+    if (!lbEl) return [];
+    if (lbEl.classList?.contains('select2-container')) {
+      const prevSel =
+        lbEl.previousElementSibling?.tagName === 'SELECT'
+          ? lbEl.previousElementSibling
+          : lbEl.parentElement?.querySelector('select');
+      if (prevSel && prevSel.options?.length > 1) {
+        return Array.from(prevSel.options)
+          .map((o) => o.text.trim())
+          .filter((t) => t && !/^(select|choose|--|please select|none)$/i.test(t))
+          .slice(0, 40);
+      }
+    }
+
+    const openTarget =
+      lbEl.querySelector?.('.select2-selection, .select2-choice') || lbEl;
+    dispatchHumanClick(openTarget);
+    await sleep(220);
+
+    const optNodes = getVisiblePopupOptions();
+    const texts = Array.from(
+      new Set(
+        optNodes
+          .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter((t) => t && t.length <= 140)
+      )
+    ).slice(0, 40);
+
+    openTarget.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    document.body?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    await sleep(60);
+    return texts;
+  }
+
+  async function selectListboxButtonOption(lbEl, targetValue, fieldLabel = '') {
+    if (!lbEl || !targetValue) return false;
+    try {
+      lbEl.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+    } catch {
+      // ignore
+    }
+
+    // If Select2 wraps an underlying <select>, try updating the native <select> first AND/OR clicking the Select2 option!
+    if (lbEl.classList?.contains('select2-container')) {
+      const prevSel =
+        lbEl.previousElementSibling?.tagName === 'SELECT'
+          ? lbEl.previousElementSibling
+          : lbEl.parentElement?.querySelector('select');
+      if (prevSel && setReactSafeValue(prevSel, targetValue, fieldLabel)) {
+        // Check if Select2 UI updated; if not, fall through to UI click
+        const afterTxt = getListboxButtonCurrentValue(lbEl);
+        if (afterTxt && !/^(select|choose|--|please select)/i.test(afterTxt)) {
+          return true;
+        }
+      }
+    }
+
+    const openTarget =
+      lbEl.querySelector?.('.select2-selection, .select2-choice') || lbEl;
+    dispatchHumanClick(openTarget);
+    await sleep(240);
+
+    let optNodes = getVisiblePopupOptions();
+    const combinedDesc = `${fieldLabel} ${getFieldDescriptor(lbEl)}`;
+    let pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
+
+    // If Select2 or Workday listbox opened a search input inside the popup, type into it to filter options
+    if (!pickNode) {
+      const popupSearchInput = queryAllDeep(
+        document,
+        '.select2-container--open input.select2-search__field, .select2-drop-active input.select2-input, [role="listbox"] input[type="text"], [data-automation-id="searchBox"]'
+      ).find((inp) => isElementVisible(inp));
+
+      if (popupSearchInput) {
+        for (const cand of expandTargetWithCitySynonyms(targetValue)) {
+          typeIntoComboboxInput(popupSearchInput, cand);
+          await sleep(340);
+          optNodes = getVisiblePopupOptions();
+          pickNode = findBestPopupOptionMatch(optNodes, cand, combinedDesc);
+          if (pickNode) break;
+        }
+      }
+    }
+
+    if (pickNode) {
+      dispatchHumanClick(pickNode);
+      await sleep(160);
+      return true;
+    }
+
+    openTarget.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    document.body?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    return false;
   }
 
   async function readComboboxOptionsPreview(comboEl) {
     if (!comboEl) return [];
     const ctrlId = comboEl.getAttribute('aria-controls') || comboEl.getAttribute('aria-owns');
     if (ctrlId) {
-      const listbox = document.getElementById(ctrlId);
+      const localRoot = queryRootForElement(comboEl);
+      const listbox =
+        (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(ctrlId) : null) ||
+        document.getElementById(ctrlId);
       if (listbox) {
-        const existing = Array.from(listbox.querySelectorAll('[role="option"], li'))
+        const existing = queryAllDeep(listbox, '[role="option"], li')
           .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
           .filter((t) => t && !/^(no\s+options|no\s+results|loading)/i.test(t));
         if (existing.length > 0) return existing.slice(0, 40);
       }
     }
 
-    // Open dropdown briefly to inspect options
     const clickTarget =
-      comboEl.closest('.select__control, [class*="select__control" i], [role="combobox"]') ||
+      comboEl.closest?.('.select__control, [class*="select__control" i], [role="combobox"]') ||
       comboEl;
     dispatchHumanClick(clickTarget);
     comboEl.focus?.();
@@ -1330,7 +1754,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       )
     ).slice(0, 40);
 
-    // Close popup cleanly so it doesn't obscure subsequent fields
     comboEl.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
@@ -1350,12 +1773,12 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   async function selectCustomComboboxOption(comboEl, targetValue, fieldLabel = '') {
     if (!comboEl || !targetValue) return false;
     try {
-      comboEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      comboEl.scrollIntoView?.({ block: 'center', behavior: 'instant' });
     } catch {
       // ignore
     }
     const clickTarget =
-      comboEl.closest('.select__control, [class*="select__control" i], [role="combobox"]') ||
+      comboEl.closest?.('.select__control, [class*="select__control" i], [role="combobox"]') ||
       comboEl;
 
     dispatchHumanClick(clickTarget);
@@ -1367,65 +1790,29 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
     let optNodes = getVisiblePopupOptions();
     const candidateTargets = expandTargetWithCitySynonyms(targetValue);
-
-    const findMatchingNode = (nodes, queryStr) => {
-      const q = String(queryStr || '').toLowerCase().trim();
-      if (!q) return null;
-      return (
-        nodes.find(
-          (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() === q
-        ) ||
-        nodes.find((n) => {
-          const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          return t && (t.includes(q) || (t.length >= 3 && q.includes(t)));
-        })
-      );
-    };
+    const combinedDesc = `${fieldLabel} ${getFieldDescriptor(comboEl)}`;
 
     let pickNode = null;
     for (const cand of candidateTargets) {
-      pickNode = findMatchingNode(optNodes, cand);
+      pickNode = findBestPopupOptionMatch(optNodes, cand, '');
       if (pickNode) break;
       if (comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
         typeIntoComboboxInput(comboEl, cand);
         await sleep(360);
         optNodes = getVisiblePopupOptions();
-        pickNode = findMatchingNode(optNodes, cand);
+        pickNode = findBestPopupOptionMatch(optNodes, cand, '');
         if (pickNode) break;
       }
     }
 
-    // Automatic "Other" / "Not Listed" fallback for University / College / School comboboxes!
-    const combinedDesc = `${fieldLabel} ${getFieldDescriptor(comboEl)}`;
     if (!pickNode && isUniversityOrCollegeField(combinedDesc)) {
-      pickNode =
-        optNodes.find((n) =>
-          OTHER_UNIVERSITY_OPTION_REGEX.test(
-            (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
-          )
-        ) ||
-        optNodes.find((n) =>
-          /\b(other|not\s+listed|unlisted)\b/i.test(
-            (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
-          )
-        );
-
+      pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
       if (!pickNode && comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
         for (const fallbackTerm of ['Other', 'Not Listed', 'Others']) {
           typeIntoComboboxInput(comboEl, fallbackTerm);
           await sleep(360);
           optNodes = getVisiblePopupOptions();
-          pickNode =
-            optNodes.find((n) =>
-              OTHER_UNIVERSITY_OPTION_REGEX.test(
-                (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
-              )
-            ) ||
-            optNodes.find((n) =>
-              /\b(other|not\s+listed|unlisted)\b/i.test(
-                (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim()
-              )
-            );
+          pickNode = findBestPopupOptionMatch(optNodes, fallbackTerm, combinedDesc);
           if (pickNode) break;
         }
       }
@@ -1437,7 +1824,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       return true;
     }
 
-    // Clear unmatched typed text and close popup cleanly so strict React-Select fields know they weren't matched
     if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
       typeIntoComboboxInput(comboEl, '');
     }
@@ -1449,29 +1835,36 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
   function getCleanFieldLabel(el) {
     if (!el) return '';
+    const localRoot = queryRootForElement(el);
     const candidates = [];
     if (el.id) {
       try {
-        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const sel = `label[for="${CSS.escape(el.id)}"]`;
+        const lbl = localRoot.querySelector(sel) || queryOneDeep(document, sel);
         if (lbl?.textContent) candidates.push(lbl.textContent);
       } catch {
         // ignore
       }
     }
-    const ariaLabelledBy = el.getAttribute('aria-labelledby');
+    const ariaLabelledBy = el.getAttribute?.('aria-labelledby');
     if (ariaLabelledBy) {
       const refText = ariaLabelledBy
         .split(/\s+/)
-        .map((id) => document.getElementById(id)?.textContent || '')
+        .map((id) => {
+          const n =
+            (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(id) : null) ||
+            document.getElementById(id);
+          return n?.textContent || '';
+        })
         .join(' ');
       if (refText.trim()) candidates.push(refText);
     }
-    const ariaLbl = el.getAttribute('aria-label');
+    const ariaLbl = el.getAttribute?.('aria-label');
     if (ariaLbl) candidates.push(ariaLbl);
-    const parentLabel = el.closest('label');
+    const parentLabel = el.closest?.('label');
     if (parentLabel?.textContent && el.type !== 'radio') candidates.push(parentLabel.textContent);
 
-    const container = el.closest(
+    const container = el.closest?.(
       '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [data-qa], [data-automation-id*="formField"], .fb-dash-form-element, [class*="field"], [class*="question"]'
     );
     if (container) {
@@ -1700,18 +2093,52 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     return false;
   }
 
+  function isInsideExplicitApplyContainer(el) {
+    if (!el) return false;
+    if (
+      el.closest?.(
+        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal[role="dialog"], [data-automation-id="applyModal"], [data-automation-id="applyFlowPage"], [class*="apply-modal" i], [class*="applyModal" i], [class*="ia-SmartApply" i], [class*="ia-BasePage" i], form[action*="apply" i], form[id*="apply" i], form[id*="application" i], #application_form, #application-form, form[data-ui="application-form"], oc-application-form, .chatbot_DrawerContentWrapper'
+      )
+    ) {
+      return true;
+    }
+    const rootNode = el.getRootNode?.();
+    if (rootNode && rootNode !== document && rootNode.host) {
+      if (rootNode.host.id === 'interop-outlet' && el.closest?.('[role="dialog"], .artdeco-modal')) {
+        return true;
+      }
+      if (/^(oc-application-form)$/i.test(rootNode.host.tagName || '')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isNonApplicationChromeControl(el) {
     if (!el) return true;
-    const insideExplicitApplyForm = Boolean(
-      el.closest(
-        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [class*="apply-modal" i], [class*="ia-SmartApply" i], [class*="ia-BasePage" i], form[action*="apply" i], form[id*="apply" i], form[id*="application" i], #application_form, #application-form'
+    const insideExplicitApplyForm = isInsideExplicitApplyContainer(el);
+
+    // Always exclude LinkedIn messaging chat overlay & cookie consent banners even if mounted at document level
+    if (
+      el.closest?.(
+        '.msg-overlay-list-bubble, .msg-overlay-conversation-bubble, [class*="msg-overlay" i], #onetrust-banner-sdk, #CybotCookiebotDialog, [class*="cookie-banner" i]'
       )
-    );
+    ) {
+      return true;
+    }
+
     if (!insideExplicitApplyForm) {
       if (
-        el.closest(
-          'header, nav, footer, [role="navigation"], [role="search"], [role="banner"], [role="contentinfo"], .global-nav, #global-nav, .jobs-search-box, [class*="jobs-search-box" i], [class*="search-bar" i], [class*="searchBox" i], [id*="keywordsearch" i], .search-reusables__filters-bar, [class*="filters-bar" i], .msg-overlay-list-bubble, .msg-overlay-conversation-bubble, [class*="msg-overlay" i], [id*="cookie" i], [class*="cookie-banner" i]'
+        el.closest?.(
+          'header, nav, [role="navigation"], [role="search"], [role="banner"], .global-nav, #global-nav, .jobs-search-box, [class*="jobs-search-box" i], [class*="global-search" i], [id*="keywordsearch" i], .search-reusables__filters-bar, [class*="filters-bar" i]'
         )
+      ) {
+        return true;
+      }
+      const footerEl = el.closest?.('footer, [role="contentinfo"]');
+      if (
+        footerEl &&
+        !footerEl.closest?.('[role="dialog"], [aria-modal="true"], .artdeco-modal, .modal, form')
       ) {
         return true;
       }
@@ -1720,13 +2147,16 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       }
     }
 
-    const desc = getFieldDescriptor(el);
-    if (
-      /\b(search|keyword|city,\s*state,\s*or\s*zip|job\s*title,\s*keywords|job\s*alert|set\s*alert|create\s*alert|notify\s*me|talent\s*community|subscribe|newsletter|cookie|write\s*a\s*message)\b/i.test(
-        desc
-      )
-    ) {
-      return true;
+    // Only exclude unmistakable global job-board header search bars & job-alert widgets — NEVER exclude form searchable dropdowns ("Search city/school"), "Write a message", or "Cookie/Privacy Policy" checkboxes!
+    if (!insideExplicitApplyForm) {
+      const desc = getFieldDescriptor(el);
+      if (
+        /\b(job\s*title,\s*keywords|search\s+jobs\s+by|city,\s*state,\s*or\s*zip\s*code|job\s*alert|set\s*alert|create\s*alert|notify\s*me\s*of\s*new\s*jobs|join\s*our\s*talent\s*community|subscribe\s*to\s*(our\s*)?newsletter)\b/i.test(
+          desc
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -1824,6 +2254,18 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
   function attachResumePdfToFileInputs(profile, root = document) {
     if (!profile?.resumeBase64) return { attachedCount: 0, requiredNonResumeLabel: '' };
+
+    // On LinkedIn Easy Apply, if a saved Resume card is already selected on the modal step, don't re-upload a duplicate file (prevents LinkedIn's 5-saved-resumes limit error!)
+    if (window.location.hostname.toLowerCase().includes('linkedin.com')) {
+      const preselectedLiResume = queryOneDeep(
+        root,
+        '.jobs-document-upload-redesign-card--selected, .jobs-document-upload-redesign-card__container input[type="radio"]:checked, [class*="jobs-document-upload" i] input[type="radio"]:checked'
+      );
+      if (preselectedLiResume) {
+        return { attachedCount: 1, requiredNonResumeLabel: '' };
+      }
+    }
+
     const cleanB64 = profile.resumeBase64.includes(',')
       ? profile.resumeBase64.split(',')[1]
       : profile.resumeBase64;
@@ -1836,7 +2278,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       type: 'application/pdf',
     });
 
-    const allFileInputs = Array.from(root.querySelectorAll('input[type="file"]:not([disabled])')).filter(
+    const allFileInputs = queryAllDeep(root, 'input[type="file"]:not([disabled])').filter(
       (inp) => !isNonApplicationChromeControl(inp)
     );
 
@@ -1873,7 +2315,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         genericCandidates.push(input);
       } else {
         // Never upload Resume.pdf into an image/photo/cover-letter/extra-document input!
-        // If optional (e.g. SAP profile image or cover letter), skip silently.
         if (
           isFieldRequired(input) &&
           (!input.files || input.files.length === 0) &&
@@ -1886,8 +2327,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       }
     }
 
-    // Fallback ONLY when no explicit Resume/CV input existed on the form:
-    // attach to at most ONE generic PDF-compatible input, and ONLY if it is required or the sole file input!
     if (!explicitResumeSlotSeen && attachedCount === 0 && genericCandidates.length > 0) {
       const targetGeneric =
         genericCandidates.find((inp) => isFieldRequired(inp)) ||
@@ -1900,26 +2339,75 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     return { attachedCount, requiredNonResumeLabel };
   }
 
-  function getActiveFormRoot() {
-    // 1. Explicit ATS application modals (LinkedIn Easy Apply, Workday applyModal, custom apply modals)
-    const explicitModals = Array.from(
-      document.querySelectorAll(
-        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [data-automation-id="applyModal"], [class*="apply-modal" i], [class*="applyModal" i], [role="dialog"][aria-label*="apply" i], [role="dialog"][aria-labelledby*="apply" i], [role="dialog"][aria-label*="resume" i]'
+  function isModalContainerElement(el) {
+    if (!el || el === document || el === document.body) return false;
+    return Boolean(
+      el.matches?.(
+        '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal, .modal-dialog, .modal, [data-automation-id="applyModal"], .chatbot_DrawerContentWrapper, .ReactModal__Content'
       )
     );
+  }
+
+  function getActiveFormRoot() {
+    const adapter = getActiveAdapter();
+
+    // 1. Adapter-specific & explicit ATS application modals (including inside LinkedIn #interop-outlet.shadowRoot!)
+    const modalSelectorList = [
+      adapter?.modalSelectors || '',
+      '.jobs-easy-apply-modal',
+      '[data-test-modal-id="easy-apply-modal"]',
+      '[data-automation-id="applyModal"]',
+      '[class*="apply-modal" i]',
+      '[class*="applyModal" i]',
+      '[role="dialog"][aria-label*="apply" i]',
+      '[role="dialog"][aria-labelledby*="apply" i]',
+      '[role="dialog"][aria-label*="resume" i]',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const explicitModals = queryAllDeep(document, modalSelectorList);
     for (const m of explicitModals) {
-      if (isElementVisible(m)) return m;
+      if (!isElementVisible(m)) continue;
+      if (typeof adapter?.isGenuineModal === 'function' && adapter.modalSelectors) {
+        try {
+          if (m.matches?.(adapter.modalSelectors) && !adapter.isGenuineModal(m)) {
+            continue;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return m;
     }
 
-    // 2. Generic dialog if it genuinely looks like an application form (>= 2 controls) OR is a dedicated Resume Upload modal (contains input[type="file"])!
-    const genericDialogs = Array.from(
-      document.querySelectorAll('[role="dialog"], [aria-modal="true"], .modal-dialog, .modal')
+    // 2. Generic dialog (Light DOM or Shadow DOM) if it looks like an application step, Resume Upload modal, or multi-step wizard dialog
+    const genericDialogs = queryAllDeep(
+      document,
+      '[role="dialog"], [aria-modal="true"], .modal-dialog, .modal'
     );
     for (const d of genericDialogs) {
       if (!isElementVisible(d) || isInsideNonApplicationSection(d)) continue;
-      const hasFileUpload = Boolean(d.querySelector('input[type="file"]:not([disabled])'));
-      if (countVisibleFormInputs(d) >= 2 || hasFileUpload) {
+      const hasFileUpload = queryAllDeep(d, 'input[type="file"]:not([disabled])').length > 0;
+      const hasStepBtn = Boolean(
+        queryOneDeep(
+          d,
+          '[data-easy-apply-next-button], button[aria-label*="Submit application" i], button[aria-label*="Review your application" i], button[aria-label*="Continue to next step" i]'
+        )
+      );
+      if (countVisibleFormInputs(d) >= 2 || hasFileUpload || hasStepBtn) {
         return d;
+      }
+    }
+
+    // 3. Dedicated ATS form root container (Greenhouse #application_form, Lever form#application-form, Workday applyFlowPage, SmartRecruiters oc-application-form, Workable)
+    if (adapter?.formRootSelectors) {
+      const roots = queryAllDeep(document, adapter.formRootSelectors);
+      for (const r of roots) {
+        if (!isElementVisible(r)) continue;
+        if (countVisibleFormInputs(r) >= Math.max(1, adapter.minInputsForForm ?? 2)) {
+          return r;
+        }
       }
     }
 
@@ -1927,8 +2415,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   function countVisibleFormInputs(root = document) {
-    const els = root.querySelectorAll(
-      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), textarea, select, [role="radiogroup"], [role="combobox"], [role="checkbox"]'
+    const els = queryAllDeep(
+      root,
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select, [role="radiogroup"], [role="combobox"], [role="checkbox"], button[aria-haspopup="listbox"], [role="button"][aria-haspopup="listbox"], .select2-container'
     );
     let count = 0;
     for (const el of els) {
@@ -1941,7 +2430,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   // ============================================================================
-  // 4. Intelligent CTA Button Selection (LinkedIn, Indeed, SAP, Naukri, Custom ATS + AI)
+  // 4. Intelligent CTA Button Selection (14 ATS Form Skills + Shadow DOM + AI)
   // ============================================================================
   function isButtonDisabled(el) {
     if (!el) return true;
@@ -1958,9 +2447,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     const rawList = [
       el.innerText || '',
       el.value || '',
-      el.getAttribute('aria-label') || '',
+      el.getAttribute?.('aria-label') || '',
       el.textContent || '',
-      el.getAttribute('title') || '',
+      el.getAttribute?.('title') || '',
     ];
     const out = [];
     for (const raw of rawList) {
@@ -1982,15 +2471,15 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
     // 1. Naukri dedicated Apply buttons
     if (host.includes('naukri.com')) {
-      const directApply = Array.from(
-        document.querySelectorAll(
-          '#apply-button, .apply-button, button[id*="apply-button"]:not(#company-site-button)'
-        )
+      const directApply = queryAllDeep(
+        document,
+        '#apply-button, .apply-button, button[id*="apply-button"]:not(#company-site-button)'
       ).find((el) => isElementVisible(el) && !isButtonDisabled(el));
       if (directApply) return { el: directApply, kind: 'naukri_direct' };
 
-      const companySiteBtn = Array.from(
-        document.querySelectorAll('#company-site-button, button[id*="company-site" i]')
+      const companySiteBtn = queryAllDeep(
+        document,
+        '#company-site-button, button[id*="company-site" i]'
       ).find((el) => isElementVisible(el) && !isButtonDisabled(el));
       if (companySiteBtn) return { el: companySiteBtn, kind: 'external_redirect' };
     }
@@ -2002,10 +2491,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       !host.includes('.apply.indeed.') &&
       !path.includes('/indeedapply/')
     ) {
-      const indeedCandidates = Array.from(
-        document.querySelectorAll(
-          '#indeedApplyButton, [data-testid="indeedApplyButton-testId"], button[id*="indeedApply" i], a[id*="indeedApply" i], .jobsearch-IndeedApplyButton-newDesign button, .jobsearch-IndeedApplyButton-newDesign a, span.indeed-apply-widget button, span.indeed-apply-widget a, button[aria-label*="Apply now" i], a[aria-label*="Apply on company site" i]'
-        )
+      const indeedCandidates = queryAllDeep(
+        document,
+        '#indeedApplyButton, [data-testid="indeedApplyButton-testId"], button[id*="indeedApply" i], a[id*="indeedApply" i], .jobsearch-IndeedApplyButton-newDesign button, .jobsearch-IndeedApplyButton-newDesign a, span.indeed-apply-widget button, span.indeed-apply-widget a, button[aria-label*="Apply now" i], a[aria-label*="Apply on company site" i]'
       ).filter((el) => isElementVisible(el) && !isButtonDisabled(el));
 
       if (indeedCandidates.length > 0) {
@@ -2016,14 +2504,14 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       }
     }
 
-    // 3. LinkedIn Easy Apply or External Apply button (querySelectorAll -> first VISIBLE match so hidden sticky header copy never blocks!)
+    // 3. LinkedIn Easy Apply or External Apply button (uses queryAllDeep -> first VISIBLE match across Light + Shadow DOM!)
     if (host.includes('linkedin.com')) {
-      const liCandidates = Array.from(
-        document.querySelectorAll(
-          'button.jobs-apply-button, a.jobs-apply-button, #jobs-apply-button-id, [data-view-name="job-apply-button"], [data-live-test-job-apply-button], .jobs-s-apply button, .jobs-s-apply a, .jobs-unified-top-card button.artdeco-button--primary, .jobs-unified-top-card a.artdeco-button--primary, .job-details-jobs-unified-top-card__container--two-pane button.artdeco-button--primary, .job-details-jobs-unified-top-card__container--two-pane a.artdeco-button--primary, button[aria-label*="Easy Apply" i], button[aria-label*="Apply to" i], a[aria-label*="Apply to" i]'
-        )
+      const liCandidates = queryAllDeep(
+        document,
+        'button.jobs-apply-button, a.jobs-apply-button, #jobs-apply-button-id, [data-view-name="job-apply-button"], [data-live-test-job-apply-button], .jobs-s-apply button, .jobs-s-apply a, .jobs-unified-top-card button.artdeco-button--primary, .jobs-unified-top-card a.artdeco-button--primary, .job-details-jobs-unified-top-card__container--two-pane button.artdeco-button--primary, .job-details-jobs-unified-top-card__container--two-pane a.artdeco-button--primary, button[aria-label*="Easy Apply" i], button[aria-label*="Apply to" i], a[aria-label*="Apply to" i]'
       ).filter((el) => {
         if (!isElementVisible(el) || isButtonDisabled(el)) return false;
+        if (isModalContainerElement(el.closest?.('[role="dialog"], .artdeco-modal'))) return false;
         const t = extractCleanButtonTexts(el).join(' ').toLowerCase();
         return /\bapply\b/.test(t) && !/\b(applied|save|saved|filter)\b/.test(t);
       });
@@ -2044,10 +2532,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       (host.includes('sap.com') || host.includes('successfactors')) &&
       countVisibleFormInputs() < 3
     ) {
-      const sapManualOpt = Array.from(
-        document.querySelectorAll(
-          '#applyOption-top-manual, a[href*="/talentcommunity/apply/"], .applyDialogApplyButton, button[class*="applyButton" i], a[class*="applyButton" i]'
-        )
+      const sapManualOpt = queryAllDeep(
+        document,
+        '#applyOption-top-manual, a[href*="/talentcommunity/apply/"], .applyDialogApplyButton, button[class*="applyButton" i], a[class*="applyButton" i]'
       ).find((el) => isElementVisible(el) && !isButtonDisabled(el));
       if (sapManualOpt) {
         return { el: sapManualOpt, kind: 'sap_apply' };
@@ -2060,15 +2547,24 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   function hasGenuineApplicationFormOnScreen() {
     const host = window.location.hostname.toLowerCase();
     const path = window.location.pathname.toLowerCase();
+    const adapter = getActiveAdapter();
 
-    // 1. Explicit ATS apply modal or route with >= 2 genuine controls
-    const inExplicitApplyModalOrContainer = Boolean(
-      document.querySelector(
-        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [class*="ia-SmartApply" i], [class*="ia-BasePage" i], #application_form, #application-form, form[action*="apply" i], form[id*="apply" i], form[id*="application" i]'
+    // 0. Open dedicated ATS application modal (including LinkedIn Easy Apply modal inside #interop-outlet.shadowRoot even on 0-input Resume/Review steps!)
+    const activeRoot = getActiveFormRoot();
+    if (activeRoot !== document && isModalContainerElement(activeRoot)) {
+      return true;
+    }
+
+    // 1. Explicit ATS apply container with >= minInputs
+    const inExplicitApplyContainer = Boolean(
+      queryOneDeep(
+        document,
+        '[class*="ia-SmartApply" i], [class*="ia-BasePage" i], #application_form, #application-form, form[action*="apply" i], form[id*="apply" i], form[id*="application" i], form[data-ui="application-form"], oc-application-form, [data-automation-id="applyFlowPage"]'
       )
     );
     const genuineInputs = countVisibleFormInputs();
-    if (inExplicitApplyModalOrContainer && genuineInputs >= 2) {
+    const minRequired = Math.max(1, adapter?.minInputsForForm ?? 2);
+    if (inExplicitApplyContainer && genuineInputs >= minRequired) {
       return true;
     }
 
@@ -2076,25 +2572,25 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     if (
       (host.startsWith('smartapply.') ||
         /\/(apply|application|indeedapply)\b/i.test(path)) &&
-      genuineInputs >= 2
+      genuineInputs >= minRequired
     ) {
       return true;
     }
 
     // 3. Active Resume/CV file upload input outside any non-application widget
-    const hasResumeUpload = Array.from(
-      document.querySelectorAll('input[type="file"]:not([disabled])')
-    ).some((inp) => {
-      if (isNonApplicationChromeControl(inp)) return false;
-      const purpose = classifyFileInputPurpose(inp);
-      return purpose === 'resume' || (purpose === 'generic_pdf_ok' && genuineInputs >= 3);
-    });
+    const hasResumeUpload = queryAllDeep(document, 'input[type="file"]:not([disabled])').some(
+      (inp) => {
+        if (isNonApplicationChromeControl(inp)) return false;
+        const purpose = classifyFileInputPurpose(inp);
+        return purpose === 'resume' || (purpose === 'generic_pdf_ok' && genuineInputs >= 3);
+      }
+    );
     if (hasResumeUpload && genuineInputs >= 2) {
       return true;
     }
 
-    // 4. Full multi-field application form (>= 5 genuine non-alert fields)
-    return genuineInputs >= 5;
+    // 4. Multi-field application form (>= 4 genuine non-alert fields)
+    return genuineInputs >= 4;
   }
 
   const APPLY_WITH_RESUME_ACTION_REGEX =
@@ -2104,18 +2600,27 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     /\b(apply\s+manually|fill\s+(out\s+|in\s+)?(form\s+)?manually|enter\s+(details\s+|info\s+)?manually|manual\s+application|continue\s+without\s+(resume|cv)|continue\s+to\s+application|proceed\s+to\s+application|start\s+manual\s+application)\b/i;
 
   const APPLY_POPUP_IGNORE_SOCIAL_REGEX =
-    /\b(linkedin|seek|xing|facebook|google|apple|twitter|glassdoor|monster|dice|sign\s*in\s*with|log\s*in\s*with|cancel|close|dismiss|back|not\s*now|job\s*alert|create\s*alert|notify\s*me|subscribe|refer|share|save\s*job)\b/i;
+    /\b(linkedin|seek|xing|facebook|google|apple|twitter|glassdoor|monster|dice|sign\s*in\s*with|log\s*in\s*with|cancel|close|dismiss|back|not\s*now|job\s*alert|create\s*alert|set\s*alert|notify\s*me|subscribe|refer|share|save\s*job)\b/i;
 
   function findApplyMethodChoiceAction(excludeEls = new Set(), scopeOnlyPopups = false) {
     const popupSelector =
       '[data-automation-id="applyModal"], [data-automation-id*="apply" i][role="dialog"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"], ul.dropdown-menu, [class*="dropdown-menu" i], [class*="apply-options" i], [class*="applyOptions" i], [class*="apply-modal" i], [class*="applyModal" i], [class*="apply-popup" i], [class*="applyPopup" i], [class*="applyDialog" i], .artdeco-modal, .modal, [class*="modal" i], [class*="popup" i], [class*="popover" i], [class*="drawer" i]';
 
-    const popupContainers = Array.from(document.querySelectorAll(popupSelector)).filter(
-      (c) =>
-        isElementVisible(c) &&
-        !isInsideNonApplicationSection(c) &&
-        !c.matches?.('.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"]')
-    );
+    const popupContainers = queryAllDeep(document, popupSelector).filter((c) => {
+      if (!isElementVisible(c) || isInsideNonApplicationSection(c)) return false;
+      if (c.matches?.('.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"]')) {
+        return false;
+      }
+      const adapter = getActiveAdapter();
+      if (
+        adapter?.id === 'linkedin_easy_apply' &&
+        typeof adapter.isGenuineModal === 'function' &&
+        adapter.isGenuineModal(c)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     // Don't treat a full multi-field application form (>= 3 text/select controls) as an "Apply Method Choice" popup
     const choicePopups = popupContainers.filter((c) => countVisibleFormInputs(c) <= 2);
@@ -2132,7 +2637,8 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     const seen = new Set();
 
     for (const { node, isPopup } of scopes) {
-      const els = node.querySelectorAll(
+      const els = queryAllDeep(
+        node,
         '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], #applyOption-top-manual, #applyOption-bottom-manual, a[href*="/talentcommunity/apply/"], button, a[href], a[role="button"], [role="button"], [role="menuitem"], input[type="button"], label[for], label'
       );
       for (const el of els) {
@@ -2148,7 +2654,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           if (!isPopup && !hasFileTarget) continue;
         }
         if (!isElementVisible(el) || isButtonDisabled(el)) continue;
-        if (el.closest('nav, footer, [role="navigation"], [role="contentinfo"]')) continue;
+        if (el.closest?.('nav, [role="navigation"]')) continue;
         if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) continue;
 
         const autoId = [
@@ -2176,7 +2682,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           texts.every(
             (t) =>
               /^(upload\s+(your\s+|my\s+|a\s+)?(resume|cv))$/i.test(t) &&
-              !document.querySelector('[data-automation-id="applyManually"]') &&
+              !queryOneDeep(document, '[data-automation-id="applyManually"]') &&
               !APPLY_MANUALLY_FALLBACK_REGEX.test((document.body?.innerText || '').slice(0, 4000))
           );
 
@@ -2229,10 +2735,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     if (dedicated) return dedicated;
 
     // Spatial + Semantic Main-Job Apply Scorer (picks the MAIN job's Apply button even when "Similar / Other Jobs" Apply buttons or bottom Job Alert forms exist!)
-    const candidates = Array.from(
-      document.querySelectorAll(
-        'a[href*="/apply"], a[href*="/application"], button, input[type="button"], a[role="button"], [role="button"], a[class*="btn" i], a[class*="button" i], a[class*="apply" i]'
-      )
+    const candidates = queryAllDeep(
+      document,
+      'a[href*="/apply"], a[href*="/application"], button, input[type="button"], a[role="button"], [role="button"], a[class*="btn" i], a[class*="button" i], a[class*="apply" i]'
     );
     const ignorePattern =
       /\b(sign in with|log in with|apply with linkedin|start apply with linkedin|refer a friend|share job|save job|saved|job alert|create alert|set alert|notify me|talent community|subscribe|newsletter|apply filters|clear filters|cancel|close|cookie)\b/i;
@@ -2250,7 +2755,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
     for (const el of candidates) {
       if (!isElementVisible(el) || isButtonDisabled(el)) continue;
-      if (el.closest('nav, footer, [role="navigation"], [role="contentinfo"]')) continue;
+      if (el.closest?.('nav, footer, [role="navigation"], [role="contentinfo"]')) continue;
       if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) continue;
       if (el.tagName === 'BUTTON' && el.type === 'submit' && genuineFormAlreadyOpen) {
         continue;
@@ -2281,14 +2786,12 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       const docTop = rect.top + window.scrollY;
       let score = isExactMatch ? 100 : 65;
 
-      // Strongly boost "Apply with Resume" / "Autofill with Resume" over "Apply Manually" if both appear on page
       if (APPLY_WITH_RESUME_ACTION_REGEX.test(matchedText)) {
         score += 140;
       } else if (APPLY_MANUALLY_FALLBACK_REGEX.test(matchedText)) {
         score -= 25;
       }
 
-      // 1. Proximity to Main Job <h1> / Hero Header
       if (mainH1) {
         const heroBox = mainH1.closest(
           'header, section, article, [class*="header" i], [class*="hero" i], [class*="top-card" i], [class*="banner" i], [class*="title" i]'
@@ -2301,12 +2804,10 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         else if (distFromH1 <= 1100) score += 35;
       }
 
-      // 2. Above-the-fold / top-of-document bonus vs far-bottom penalty
       if (docTop < 850) score += 55;
       else if (docTop < 1600) score += 25;
       else if (docTop > 2800) score -= 45;
 
-      // 3. URL Job ID / path alignment
       if (el.tagName === 'A' && el.getAttribute('href')) {
         const rawHref = el.getAttribute('href') || '';
         const linkToken = extractUrlJobIdentifierToken(el.href);
@@ -2320,7 +2821,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
       }
 
-      // 4. Target role title mentioned in aria-label / nearby hero container
       if (
         targetRoleLower &&
         texts.some((t) => t.toLowerCase().includes(targetRoleLower.slice(0, 24)))
@@ -2328,7 +2828,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         score += 60;
       }
 
-      // 5. Primary visual CTA class bonus
       const cls = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
       if (/\b(primary|cta|apply[-_]?btn|applyButton|hero)\b/i.test(cls)) {
         score += 30;
@@ -2343,11 +2842,18 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     return { el: scoredCandidates[0].el, kind: 'generic_apply' };
   }
 
-  function findFormActionButtons(root = document) {
-    const scopes = root && root !== document ? [root, document] : [document];
+  function findFormActionButtons(root = document, options = {}) {
+    const { hasFormControls = true } = options;
+    const adapter = getActiveAdapter();
+    const isModalRoot = root && root !== document && isModalContainerElement(root);
 
-    const submitExactRegex =
-      /^(submit|submit now|submit form|submit details|submit application|submit my application|submit candidacy|submit your application|submit resume|submit cv|submit profile|send application|send my application|send your application|send resume|finish|finish application|complete application|confirm and submit|confirm & submit|confirm application|apply|apply now|apply with indeed|quick apply)$/i;
+    // STRICT MODAL SCOPING: When an application modal is open (e.g. LinkedIn Easy Apply), NEVER fall back to `document` behind the modal!
+    const scopes =
+      root && root !== document ? (isModalRoot ? [root] : [root, document]) : [document];
+
+    const submitExactBaseRegex =
+      /^(submit|submit now|submit form|submit details|submit application|submit my application|submit candidacy|submit your application|submit resume|submit cv|submit profile|send application|send my application|send your application|send resume|finish|finish application|complete application|confirm and submit|confirm & submit|confirm application|apply with indeed)$/i;
+    const bareApplySubmitRegex = /^(apply|apply now|quick apply)$/i;
     const submitPhraseRegex =
       /\b(submit\s+(my\s+|your\s+)?(application|candidacy|resume|cv|profile)|send\s+(my\s+|your\s+)?(application|candidacy|resume|cv)|complete\s+(my\s+|your\s+)?application|confirm\s+(&|and)\s+submit|finish\s+(&|and)\s+submit|apply\s+with\s+indeed)\b/i;
 
@@ -2357,7 +2863,24 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       /\b(continue\s+to\s+(next|review|application)|proceed\s+to\s+(next|review|application)|upload\s+(&|and)\s+continue|parse\s+(&|and)\s+continue|review\s+(your\s+|my\s+)?application|save\s+(&|and)\s+continue|next\s+step)\b/i;
 
     const ignoreRegex =
-      /\b(cancel|back|previous|discard|close|refer|share|save job|saved|job alert|create alert|set alert|notify me|subscribe|newsletter|apply filters|clear|search|cookie|sign in with|apply with linkedin|edit\b)\b/i;
+      /\b(cancel|back|previous|discard|close|refer|share|save job|saved|job alert|create alert|set alert|notify me|subscribe|newsletter|apply filters|clear|search|cookie|sign in with|continue with google|sign in|log in|apply with linkedin|edit\b)\b/i;
+
+    const allowBareApplyAsSubmit =
+      Boolean(hasFormControls) &&
+      !isModalRoot &&
+      adapter?.id !== 'linkedin_easy_apply' &&
+      !window.location.hostname.toLowerCase().includes('linkedin.com');
+
+    const matchesSubmitText = (texts) =>
+      texts.some(
+        (t) =>
+          submitExactBaseRegex.test(t) ||
+          submitPhraseRegex.test(t) ||
+          (allowBareApplyAsSubmit && bareApplySubmitRegex.test(t))
+      );
+
+    const matchesNextText = (texts) =>
+      texts.some((t) => nextExactRegex.test(t) || nextPhraseRegex.test(t));
 
     let disabledSubmitBtn = null;
 
@@ -2365,12 +2888,29 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       let submitBtn = null;
       let nextBtn = null;
 
-      // 1. Check dedicated high-certainty ATS Submit / Next buttons first (Indeed SmartApply, LinkedIn Easy Apply, Workday, SAP)
-      const explicitButtons = Array.from(
-        scope.querySelectorAll(
-          'button[data-testid*="submit" i], button.ia-continueButton, button[data-testid="continue-button"], button[aria-label*="Submit application" i], button[data-easy-apply-next-button], button[data-automation-id="bottom-navigation-next-button"], button#anchor_apply, input#anchor_apply, a.rcmSaveButton'
-        )
-      ).filter(
+      // 1. Check dedicated ATS Adapter Submit & Next selectors first (via Shadow-DOM-aware queryAllDeep!)
+      const explicitSelector = [
+        adapter?.submitButtonSelectors || '',
+        adapter?.nextButtonSelectors || '',
+        'button[data-testid*="submit" i]',
+        'button.ia-continueButton',
+        'button[data-testid="continue-button"]',
+        'button[aria-label*="Submit application" i]',
+        'button[aria-label*="Continue to next step" i]',
+        'button[aria-label*="Review your application" i]',
+        'button[data-easy-apply-next-button]',
+        'button[data-live-test-easy-apply-next-button]',
+        'button[data-live-test-easy-apply-review-button]',
+        'button[data-live-test-easy-apply-submit-button]',
+        'button[data-automation-id="bottom-navigation-next-button"]',
+        'button#anchor_apply',
+        'input#anchor_apply',
+        'a.rcmSaveButton',
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      const explicitButtons = queryAllDeep(scope, explicitSelector).filter(
         (b) =>
           isElementVisible(b) &&
           !isInsideNonApplicationSection(b) &&
@@ -2381,12 +2921,28 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         const texts = extractCleanButtonTexts(btn);
         const joined = texts.join(' ');
         if (ignoreRegex.test(joined)) continue;
+
+        // Classify dual-purpose primary buttons (LinkedIn footer primary button, Workday bottom-navigation-next-button) by text/aria-label first!
+        const textSaysNext = matchesNextText(texts);
+        const textSaysSubmit = matchesSubmitText(texts);
+        const isUnambiguousSubmitSelector = Boolean(
+          btn.matches?.(
+            'button[aria-label*="Submit application" i], button[data-live-test-easy-apply-submit-button], button[data-testid*="submit" i], #submit_app, button#btn-submit, button[data-test="footer-submit"], button[data-ui="application-form-submit"], button#anchor_apply, input#anchor_apply, a.rcmSaveButton'
+          )
+        );
+        const isUnambiguousNextSelector = Boolean(
+          btn.matches?.(
+            '.ia-continueButton, [data-testid="continue-button"], [data-easy-apply-next-button], [data-live-test-easy-apply-next-button], [data-live-test-easy-apply-review-button], button[aria-label*="Continue to next step" i], button[aria-label*="Review your application" i], button[data-test="footer-next"]'
+          )
+        );
+
         const looksLikeSubmit =
-          texts.some((t) => submitExactRegex.test(t) || submitPhraseRegex.test(t)) ||
-          btn.matches(
-            'button[data-testid*="submit" i], button[aria-label*="Submit application" i], button#anchor_apply, input#anchor_apply, a.rcmSaveButton'
-          );
-        const looksLikeNext = texts.some((t) => nextExactRegex.test(t) || nextPhraseRegex.test(t));
+          textSaysSubmit || (!textSaysNext && isUnambiguousSubmitSelector);
+        const looksLikeNext =
+          textSaysNext ||
+          (!textSaysSubmit &&
+            (isUnambiguousNextSelector ||
+              Boolean(btn.matches?.('[data-automation-id="bottom-navigation-next-button"]'))));
 
         if (isButtonDisabled(btn)) {
           if (looksLikeSubmit && !disabledSubmitBtn) disabledSubmitBtn = btn;
@@ -2394,22 +2950,15 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
         if (looksLikeSubmit && !submitBtn) {
           submitBtn = btn;
-        } else if (
-          (looksLikeNext ||
-            btn.matches(
-              '.ia-continueButton, [data-easy-apply-next-button], [data-automation-id="bottom-navigation-next-button"]'
-            )) &&
-          !nextBtn
-        ) {
+        } else if (looksLikeNext && !nextBtn) {
           nextBtn = btn;
         }
       }
 
-      // 2. Scan all interactive buttons/links in scope (excluding Job Alert widgets & Similar/Other Jobs cards!)
-      const buttons = Array.from(
-        scope.querySelectorAll(
-          'button, input[type="submit"], input[type="button"], a[role="button"], [role="button"], a.btn, a[class*="button" i]'
-        )
+      // 2. Scan all interactive buttons/links in scope (allowing modal/form <footer> action bars while excluding site-wide page footers!)
+      const buttons = queryAllDeep(
+        scope,
+        'button, input[type="submit"], input[type="button"], a[role="button"], [role="button"], a.btn, a[class*="button" i]'
       ).filter(
         (b) =>
           isElementVisible(b) &&
@@ -2418,22 +2967,29 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       );
 
       for (const btn of buttons) {
-        if (btn.closest('nav, footer, [role="navigation"], [role="contentinfo"]')) continue;
+        if (btn.closest?.('nav, [role="navigation"]')) continue;
+        const footerAncestor = btn.closest?.('footer, [role="contentinfo"]');
+        if (
+          footerAncestor &&
+          !footerAncestor.closest?.(
+            '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
+          )
+        ) {
+          continue;
+        }
+
         const texts = extractCleanButtonTexts(btn).filter((t) => t.length <= 110);
         if (texts.length === 0) continue;
         if (texts.some((t) => ignoreRegex.test(t))) continue;
 
-        const isSubmitMatch = texts.some(
-          (t) => submitExactRegex.test(t) || submitPhraseRegex.test(t)
-        );
-        const isNextMatch = texts.some(
-          (t) =>
-            nextExactRegex.test(t) ||
-            nextPhraseRegex.test(t) ||
-            btn.matches(
+        const isSubmitMatch = matchesSubmitText(texts);
+        const isNextMatch =
+          matchesNextText(texts) ||
+          Boolean(
+            btn.matches?.(
               'button[aria-label*="Continue to next step" i], button[aria-label*="Review your application" i], button[data-automation-id*="bottom-navigation-next"]'
             )
-        );
+          );
 
         if (isButtonDisabled(btn)) {
           if (isSubmitMatch && !disabledSubmitBtn) disabledSubmitBtn = btn;
@@ -2447,20 +3003,24 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
       }
 
-      // 3. Fallback to enabled button[type="submit"] / input[type="submit"] inside genuine application form
-      if (!submitBtn) {
-        const fallbackSubmits = Array.from(
-          scope.querySelectorAll('button[type="submit"], input[type="submit"]')
+      // 3. Fallback to enabled button[type="submit"] / input[type="submit"] ONLY when genuine form controls exist
+      if (!submitBtn && hasFormControls) {
+        const fallbackSubmits = queryAllDeep(
+          scope,
+          'button[type="submit"], input[type="submit"]'
         ).filter((b) => isElementVisible(b) && !isNonApplicationChromeControl(b));
 
         for (const fb of fallbackSubmits) {
           const texts = extractCleanButtonTexts(fb);
           if (texts.some((t) => ignoreRegex.test(t))) continue;
+          if (!allowBareApplyAsSubmit && texts.some((t) => bareApplySubmitRegex.test(t))) {
+            continue;
+          }
           if (isButtonDisabled(fb)) {
             if (!disabledSubmitBtn) disabledSubmitBtn = fb;
             continue;
           }
-          if (texts.some((t) => nextExactRegex.test(t) || nextPhraseRegex.test(t))) {
+          if (matchesNextText(texts)) {
             nextBtn = nextBtn || fb;
           } else {
             submitBtn = fb;
@@ -2742,8 +3302,15 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     if (entry.kind === 'combobox' && entry.el) {
       return selectCustomComboboxOption(entry.el, fixedValue, entry.label || '');
     }
+    if (entry.kind === 'listbox_button' && entry.el) {
+      return selectListboxButtonOption(entry.el, fixedValue, entry.label || '');
+    }
     if (entry.el) {
-      return setReactSafeValue(entry.el, fixedValue, entry.label || '');
+      const ok = setReactSafeValue(entry.el, fixedValue, entry.label || '');
+      if (ok && shouldCheckTypeahead(entry.el, entry.label || '')) {
+        await tryClickTypeaheadSuggestion(entry.el, fixedValue, entry.label || '');
+      }
+      return ok;
     }
     return false;
   }
@@ -2776,13 +3343,13 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     const { attachedCount, requiredNonResumeLabel } = attachResumePdfToFileInputs(profile, root);
     let filledCount = 0;
     let changedDropdownOrRadio = false;
+    const hostLower = window.location.hostname.toLowerCase();
 
-    // On Indeed SmartApply resume step, if a saved resume card/radio exists and none is selected yet, select it
-    if (window.location.hostname.toLowerCase().includes('indeed.com')) {
-      const resumeRadios = Array.from(
-        root.querySelectorAll(
-          'input[type="radio"][name*="resume" i]:not([disabled]), [data-testid*="ResumeSelection" i] input[type="radio"]:not([disabled])'
-        )
+    // On Indeed SmartApply or LinkedIn Easy Apply resume step, if a saved resume card/radio exists and none is selected yet, select it
+    if (hostLower.includes('indeed.com') || hostLower.includes('linkedin.com')) {
+      const resumeRadios = queryAllDeep(
+        root,
+        'input[type="radio"][name*="resume" i]:not([disabled]), [data-testid*="ResumeSelection" i] input[type="radio"]:not([disabled]), .jobs-document-upload-redesign-card__container input[type="radio"]:not([disabled])'
       );
       if (resumeRadios.length > 0 && !resumeRadios.some((r) => r.checked)) {
         const lbl = findAssociatedLabelElement(resumeRadios[0]);
@@ -2798,25 +3365,24 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     let fieldSeq = 0;
 
     // ------------------------------------------------------------------------
-    // A. Custom Comboboxes / React-Select Dropdowns (Greenhouse, Ashby, Lever, Workday)
+    // A. Custom Comboboxes / React-Select Dropdowns (Greenhouse, Ashby, Lever, Workday, LinkedIn)
     // ------------------------------------------------------------------------
-    const comboboxEls = Array.from(
-      root.querySelectorAll(
-        'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"])'
-      )
+    const comboboxEls = queryAllDeep(
+      root,
+      'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"])'
     ).filter(
       (el) =>
         !isNonApplicationChromeControl(el) &&
-        (isElementVisible(el) || isElementVisible(el.closest('.select__control, [class*="select" i]')))
+        (isElementVisible(el) || isElementVisible(el.closest?.('.select__control, [class*="select" i]')))
     );
 
     for (const combo of comboboxEls) {
       handledElements.add(combo);
-      for (const innerInput of combo.querySelectorAll?.('input') || []) {
+      for (const innerInput of queryAllDeep(combo, 'input')) {
         handledElements.add(innerInput);
       }
 
-      const selectBox = combo.closest(
+      const selectBox = combo.closest?.(
         '.select__control, [class*="select__control" i], .field, .application-field, [class*="field" i]'
       );
       const singleValNode = selectBox?.querySelector(
@@ -2888,19 +3454,116 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
 
     // ------------------------------------------------------------------------
-    // B. Standard Text / Number / Date / Email / URL Inputs, Textareas & Native <select>
+    // A2. Custom Listbox Trigger Buttons, Workday selectWidget, MUI Select & Select2 Dropdowns
     // ------------------------------------------------------------------------
-    const controls = Array.from(
-      root.querySelectorAll(
-        'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"]), textarea, select'
-      )
+    const listboxTriggers = queryAllDeep(
+      root,
+      'button[aria-haspopup="listbox"]:not([disabled]), [role="button"][aria-haspopup="listbox"]:not([aria-disabled="true"]), [data-automation-id*="selectWidget" i] button:not([disabled]), [class*="MuiSelect-select" i][role="button"]:not([aria-disabled="true"]), .select2-container:not(.select2-container-disabled)'
+    ).filter(
+      (el) =>
+        !handledElements.has(el) &&
+        !el.closest?.('[role="combobox"]') &&
+        !isNonApplicationChromeControl(el) &&
+        isElementVisible(el)
+    );
+
+    for (const lbEl of listboxTriggers) {
+      handledElements.add(lbEl);
+      for (const inner of queryAllDeep(lbEl, 'input, select, button')) {
+        handledElements.add(inner);
+      }
+      // If Select2 wraps an adjacent hidden <select>, mark it handled so we don't double-process
+      if (lbEl.classList?.contains('select2-container')) {
+        const prevSel =
+          lbEl.previousElementSibling?.tagName === 'SELECT'
+            ? lbEl.previousElementSibling
+            : lbEl.parentElement?.querySelector('select');
+        if (prevSel) handledElements.add(prevSel);
+      }
+
+      fieldSeq += 1;
+      const fieldId = `listbox_${fieldSeq}`;
+      const wrapperBox = lbEl.closest?.(
+        '.field, .application-field, .form-group, [data-automation-id*="formField" i], [class*="field" i], [class*="question" i]'
+      );
+      const label = getCleanFieldLabel(lbEl) || getCleanFieldLabel(wrapperBox) || fieldId;
+      const required = isFieldRequired(lbEl, wrapperBox);
+      const currentVal = getListboxButtonCurrentValue(lbEl);
+
+      if (
+        currentVal &&
+        !/^(select|choose|--|none|please\s+select|select\s+one|select\s+an\s+option)$/i.test(
+          currentVal
+        ) &&
+        currentVal.toLowerCase() !== label.toLowerCase()
+      ) {
+        taggedFieldMap.set(fieldId, {
+          el: lbEl,
+          kind: 'listbox_button',
+          label,
+          required,
+          options: [],
+        });
+        continue;
+      }
+
+      const savedLb = lookupSavedAnswer(label, profile.customAnswers);
+      if (savedLb !== null && (await selectListboxButtonOption(lbEl, savedLb, label))) {
+        filledCount += 1;
+        changedDropdownOrRadio = true;
+        taggedFieldMap.set(fieldId, {
+          el: lbEl,
+          kind: 'listbox_button',
+          label,
+          required,
+          options: [],
+        });
+        await humanPause(140, 280);
+        continue;
+      }
+
+      const options = listboxTriggers.length <= 14 ? await readListboxButtonOptions(lbEl) : [];
+      taggedFieldMap.set(fieldId, {
+        el: lbEl,
+        kind: 'listbox_button',
+        label,
+        required,
+        options,
+      });
+
+      if (isConsentOrAgreementQuestion(label)) {
+        const affirm = pickAffirmativeOption(options) || 'Yes';
+        if (await selectListboxButtonOption(lbEl, affirm, label)) {
+          filledCount += 1;
+          changedDropdownOrRadio = true;
+          await humanPause(140, 280);
+          continue;
+        }
+      }
+
+      unresolvedItems.push({
+        fieldId,
+        kind: 'listbox_button',
+        label,
+        required,
+        options,
+        el: lbEl,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // B. Standard Text / Search / Number / Date / Email / URL Inputs, Textareas & Native <select>
+    // ------------------------------------------------------------------------
+    const controls = queryAllDeep(
+      root,
+      'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select'
     ).filter(
       (el) =>
         !handledElements.has(el) &&
         !el.disabled &&
         !el.readOnly &&
         !isNonApplicationChromeControl(el) &&
-        isElementVisible(el)
+        (el.tagName === 'SELECT' ? isControlOrLabelVisible(el) : isElementVisible(el))
     );
 
     for (const el of controls) {
@@ -2931,7 +3594,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           ? Boolean(
               el.value &&
                 el.selectedIndex >= 0 &&
-                !/^(select|choose|--|please select|none)$/i.test(
+                !/^(select|choose|--|please select|none|select an option)$/i.test(
                   (el.options[el.selectedIndex]?.text || '').trim()
                 )
             )
@@ -2959,6 +3622,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       } else {
         const exactVal = deterministicExactValue(el, desc, profile);
         if (exactVal !== null && setReactSafeValue(el, exactVal, label)) {
+          if (shouldCheckTypeahead(el, label)) {
+            await tryClickTypeaheadSuggestion(el, exactVal, label);
+          }
           filledCount += 1;
           await humanPause(110, 240);
           continue;
@@ -2979,7 +3645,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     // C. Radio Groups (Native <input type="radio">, ARIA [role="radiogroup"], and Yes/No Pill Buttons)
     // ------------------------------------------------------------------------
     const radioGroups = new Map();
-    const radios = Array.from(root.querySelectorAll('input[type="radio"]:not([disabled])')).filter(
+    const radios = queryAllDeep(root, 'input[type="radio"]:not([disabled])').filter(
       (r) => !isNonApplicationChromeControl(r)
     );
     for (const r of radios) {
@@ -3065,14 +3731,14 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
 
     // C2. Custom ARIA [role="radiogroup"] / [role="radio"] (without native <input type="radio">)
-    const ariaRadioGroups = Array.from(root.querySelectorAll('[role="radiogroup"]')).filter(
+    const ariaRadioGroups = queryAllDeep(root, '[role="radiogroup"]').filter(
       (rg) => !isNonApplicationChromeControl(rg) && isElementVisible(rg)
     );
     for (const rg of ariaRadioGroups) {
-      if (rg.querySelector('input[type="radio"]')) continue;
-      const ariaRadios = Array.from(
-        rg.querySelectorAll('[role="radio"]:not([aria-disabled="true"])')
-      ).filter((r) => isElementVisible(r));
+      if (queryAllDeep(rg, 'input[type="radio"]').length > 0) continue;
+      const ariaRadios = queryAllDeep(rg, '[role="radio"]:not([aria-disabled="true"])').filter(
+        (r) => isElementVisible(r)
+      );
       if (ariaRadios.length === 0) continue;
 
       const optionMap = ariaRadios
@@ -3087,7 +3753,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
       const optionTexts = optionMap.map((o) => o.text);
       const container =
-        rg.closest(
+        rg.closest?.(
           '.field, .application-field, .form-group, fieldset, [class*="question" i], [class*="field" i]'
         ) || rg;
       const questionLabel = extractRadioGroupQuestionLabel(container, optionTexts, rg);
@@ -3141,20 +3807,24 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
 
     // C3. Yes / No Toggle Pill <button> Pairs (e.g. Ashby boolean screening & consent toggles)
-    const questionBoxes = Array.from(
-      root.querySelectorAll(
-        '.field, .application-field, .form-group, fieldset, [class*="question" i], [class*="fieldEntry" i], [class*="formField" i]'
-      )
+    const questionBoxes = queryAllDeep(
+      root,
+      '.field, .application-field, .form-group, fieldset, [class*="question" i], [class*="fieldEntry" i], [class*="formField" i]'
     ).filter((box) => !isNonApplicationChromeControl(box) && isElementVisible(box));
 
     const seenPillButtons = new Set();
     for (const box of questionBoxes) {
-      if (box.querySelector('input, select, textarea, [role="radiogroup"], [role="combobox"]')) {
+      if (
+        queryAllDeep(
+          box,
+          'input, select, textarea, [role="radiogroup"], [role="combobox"], [aria-haspopup="listbox"]'
+        ).length > 0
+      ) {
         continue;
       }
-      const btns = Array.from(
-        box.querySelectorAll('button:not([type="submit"]):not([disabled])')
-      ).filter((b) => isElementVisible(b) && !seenPillButtons.has(b));
+      const btns = queryAllDeep(box, 'button:not([type="submit"]):not([disabled])').filter(
+        (b) => isElementVisible(b) && !seenPillButtons.has(b)
+      );
       if (btns.length < 2 || btns.length > 4) continue;
 
       const texts = btns.map((b) => (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim());
@@ -3218,16 +3888,16 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
 
     // ------------------------------------------------------------------------
-    // D. Checkboxes (Native <input type="checkbox"> + ARIA [role="checkbox"], including Multi-Checkbox Location/Mode Groups)
+    // D. Checkboxes (Native <input type="checkbox"> + ARIA [role="checkbox"], including Multi-Checkbox Groups)
     // ------------------------------------------------------------------------
     const allCheckboxes = [
-      ...Array.from(root.querySelectorAll('input[type="checkbox"]:not([disabled])')),
-      ...Array.from(root.querySelectorAll('[role="checkbox"]:not([aria-disabled="true"])')),
+      ...queryAllDeep(root, 'input[type="checkbox"]:not([disabled])'),
+      ...queryAllDeep(root, '[role="checkbox"]:not([aria-disabled="true"])'),
     ].filter((cb) => !isNonApplicationChromeControl(cb) && isControlOrLabelVisible(cb));
 
     const cbGroupMetaCache = new Map();
     const getCheckboxGroupInfo = (cb) => {
-      const groupBox = cb.closest(
+      const groupBox = cb.closest?.(
         'fieldset, [role="group"], .field, .application-field, .form-group, .fb-dash-form-element, [class*="question" i], [class*="fieldEntry" i]'
       );
       if (!groupBox) return { groupBox: null, isMultiGroup: false, groupHeading: '', groupRequired: false };
@@ -3254,6 +3924,14 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       const lbl = getCleanFieldLabel(cb);
       if (!lbl) continue;
 
+      // Skip LinkedIn optional "Follow <Company> to stay up to date" checkbox so we don't spam-follow companies
+      if (
+        cb.id === 'follow-company-checkbox' ||
+        /^follow\s+.+\s+to\s+stay\s+up\s+to\s+date/i.test(lbl)
+      ) {
+        continue;
+      }
+
       const { groupBox, isMultiGroup, groupHeading, groupRequired } = getCheckboxGroupInfo(cb);
       const effectiveLabel =
         isMultiGroup &&
@@ -3262,14 +3940,15 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           ? `${groupHeading} — Option: ${lbl}`
           : lbl;
 
+      const isOptionalMarketing =
+        /\b(marketing|promotional|newsletter|send\s+me\s+job\s+alerts|email\s+me\s+similar\s+jobs)\b/i.test(
+          effectiveLabel
+        ) && !isFieldRequired(cb);
+      if (isOptionalMarketing) continue;
+
       const isCoreConsent =
         isConsentOrAgreementQuestion(effectiveLabel) &&
         !/\b(marketing|promotional|newsletter)\b/i.test(effectiveLabel);
-      const isLocationOrModeMultiGroup =
-        isMultiGroup &&
-        /\b(location|city|cities|work\s*mode|work\s*arrangement|remote|hybrid|onsite|office)\b/i.test(
-          `${groupHeading} ${lbl}`
-        );
       const required = isFieldRequired(cb) || isCoreConsent || groupRequired;
 
       fieldSeq += 1;
@@ -3306,22 +3985,21 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
       }
 
-      if (required || isLocationOrModeMultiGroup) {
-        unresolvedItems.push({
-          fieldId,
-          kind: 'checkbox',
-          label: effectiveLabel,
-          required: Boolean(required),
-          options: ['Yes / Checked', 'No / Unchecked'],
-          el: cb,
-          groupBox: isMultiGroup ? groupBox : null,
-          groupQuestion: isMultiGroup && groupHeading ? groupHeading : '',
-        });
-      }
+      // Send all remaining application checkboxes to Gemini so JS-validated declarations & multi-checkbox skills/locations are answered!
+      unresolvedItems.push({
+        fieldId,
+        kind: 'checkbox',
+        label: effectiveLabel,
+        required: Boolean(required),
+        options: ['Yes / Checked', 'No / Unchecked'],
+        el: cb,
+        groupBox: isMultiGroup ? groupBox : null,
+        groupQuestion: isMultiGroup && groupHeading ? groupHeading : '',
+      });
     }
 
     // ------------------------------------------------------------------------
-    // E. Resolve All Remaining Fields via Multimodal Resume PDF + Gemini 2.5 Flash (with 1x Retry)
+    // E. Resolve All Remaining Fields via Multimodal Resume PDF + Gemini Flash (with 1x Retry)
     // ------------------------------------------------------------------------
     let aiSucceeded = true;
     let aiError = '';
@@ -3376,8 +4054,18 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             item.filled = true;
             await humanPause(150, 320);
           }
+        } else if (item.kind === 'listbox_button' && item.el) {
+          if (await selectListboxButtonOption(item.el, decision.value, item.label)) {
+            filledCount += 1;
+            changedDropdownOrRadio = true;
+            item.filled = true;
+            await humanPause(150, 320);
+          }
         } else if (item.el) {
           if (setReactSafeValue(item.el, decision.value, item.label)) {
+            if (shouldCheckTypeahead(item.el, item.label)) {
+              await tryClickTypeaheadSuggestion(item.el, decision.value, item.label);
+            }
             filledCount += 1;
             if (item.kind === 'select') changedDropdownOrRadio = true;
             item.filled = true;
@@ -3393,18 +4081,17 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
     // E2. Quick follow-up pass if selecting "Other" (e.g. University -> "Other") or a radio option dynamically revealed a conditional input on the same step!
     if (aiSucceeded && changedDropdownOrRadio) {
-      await sleep(320);
-      const newlyRevealedControls = Array.from(
-        root.querySelectorAll(
-          'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"]), textarea, select'
-        )
+      await sleep(340);
+      const newlyRevealedControls = queryAllDeep(
+        root,
+        'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select'
       ).filter(
         (el) =>
           !handledElements.has(el) &&
           !el.disabled &&
           !el.readOnly &&
           !isNonApplicationChromeControl(el) &&
-          isElementVisible(el) &&
+          (el.tagName === 'SELECT' ? isControlOrLabelVisible(el) : isElementVisible(el)) &&
           !String(el.value || '').trim()
       );
       if (newlyRevealedControls.length > 0 && newlyRevealedControls.length <= 6) {
@@ -3444,8 +4131,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (item.filled || !item.required) continue;
         // For multi-checkbox groups (e.g. Preferred Locations), once at least 1 option in the group is checked, unchecked sibling boxes are satisfied!
         if (item.groupBox) {
-          const anyGroupChecked = Array.from(
-            item.groupBox.querySelectorAll('input[type="checkbox"], [role="checkbox"]')
+          const anyGroupChecked = queryAllDeep(
+            item.groupBox,
+            'input[type="checkbox"], [role="checkbox"]'
           ).some((c) =>
             c.tagName === 'INPUT' ? Boolean(c.checked) : c.getAttribute('aria-checked') === 'true'
           );
@@ -3481,15 +4169,17 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       if (detectPositiveSubmissionConfirmation()) {
         return { done: true, status: 'applied_form', notes: 'Applied & verified on Naukri.' };
       }
-      const drawer = document.querySelector(
+      const drawer = queryOneDeep(
+        document,
         '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"], .chatbot_MessageContainer'
       );
       if (!drawer || !isElementVisible(drawer)) {
         break;
       }
 
-      const botMsgs = Array.from(
-        drawer.querySelectorAll('.botItem .botMsg, .botMsg, [class*="botMsg"]')
+      const botMsgs = queryAllDeep(
+        drawer,
+        '.botItem .botMsg, .botMsg, [class*="botMsg"]'
       );
       const rawQuestion = (botMsgs[botMsgs.length - 1]?.textContent || '')
         .replace(/\s+/g, ' ')
@@ -3605,7 +4295,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   // ============================================================================
-  // 6. Strict Post-Submit Verifier (Never Closes Tab on Error / Unconfirmed Submit)
+  // 6. Strict Post-Submit Verifier (2-Round Closed-Loop Error Repair, Never Closes on Error)
   // ============================================================================
   async function verifySubmissionOutcome({
     profile,
@@ -3616,7 +4306,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     taggedFieldMap,
     totalFilled,
     totalAttached,
-    allowFormatFixRetry = true,
+    repairAttempt = 0,
   }) {
     await waitForSubmissionSettle(6200);
 
@@ -3642,7 +4332,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
 
     const root = getActiveFormRoot();
-    const visibleErrors = collectVisibleFormErrors(root);
+    const visibleErrors = collectVisibleFormErrors(root, { includeHtml5Invalid: true });
 
     // 3. Deterministic positive confirmation ONLY when zero form errors are visible
     if (
@@ -3659,7 +4349,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       };
     }
 
-    // 4. Ask Gemini Page-State Verifier to inspect actual DOM errors, missed radios/checkboxes, popups, or confirmation
+    // 4. Ask Gemini Page-State Verifier to inspect actual DOM errors, per-field errors, missed radios/checkboxes, popups, or confirmation
     const aiCheck = await askAiForActionOrVerification(
       'verify_submit',
       application,
@@ -3698,8 +4388,23 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       };
     }
 
-    // 5. Auto-fix validation / format / missed-radio / missed-consent errors once and re-submit!
-    if (allowFormatFixRetry) {
+    if (Array.isArray(analysis?.missingQuestions) && analysis.missingQuestions.length > 0) {
+      const qSummary = analysis.missingQuestions
+        .slice(0, 3)
+        .map((q) => q.question)
+        .join('; ');
+      renderMissingDetailsOverlay(application, analysis.missingQuestions);
+      showBanner(`Missing mandatory detail: ${qSummary.slice(0, 90)}`, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+        missingQuestions: analysis.missingQuestions,
+        closeTab: false,
+      };
+    }
+
+    // 5. Up to 2 rounds of closed-loop validation / format / typeahead / missed-radio / missed-consent auto-repair!
+    if (repairAttempt < 2) {
       let fixedAny = false;
 
       if (
@@ -3715,7 +4420,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
       }
 
-      // Also re-scan the active form in case Submit newly revealed required fields or invalid consent radios/checkboxes
+      // Re-scan active form in case clicking Submit revealed conditional required fields or unselected controls
       const postFill = await fillAndValidateVisibleForm(profile, application);
       if (postFill.filledCount > 0) {
         fixedAny = true;
@@ -3737,11 +4442,17 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
       }
 
       if (fixedAny) {
-        showBanner('Auto-fixed form validation error — retrying Submit & verifying...', 'green');
-        await sleep(550);
-        const retryButtons = findFormActionButtons(getActiveFormRoot());
+        showBanner(
+          `Auto-fixed form validation error (round ${repairAttempt + 1}/2) — retrying Submit...`,
+          'green'
+        );
+        await sleep(600);
+        const activeRoot = getActiveFormRoot();
+        scrollFormToRevealActions(activeRoot);
+        const retryButtons = findFormActionButtons(activeRoot, { hasFormControls: true });
         const btnToClick = retryButtons.submitBtn || submitBtn;
-        if (btnToClick && isElementVisible(btnToClick) && !btnToClick.disabled) {
+        if (btnToClick && isElementVisible(btnToClick) && !isButtonDisabled(btnToClick)) {
+          await humanPause(550, 950);
           dispatchHumanClick(btnToClick);
           return verifySubmissionOutcome({
             profile,
@@ -3749,36 +4460,35 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             submitBtn: btnToClick,
             beforeUrl,
             beforeInputCount,
-            taggedFieldMap: postFill.taggedFieldMap || taggedFieldMap,
+            taggedFieldMap: postFill.taggedFieldMap?.size ? postFill.taggedFieldMap : taggedFieldMap,
             totalFilled: totalFilled + postFill.filledCount,
             totalAttached: Math.max(totalAttached, postFill.attachedCount),
-            allowFormatFixRetry: false,
+            repairAttempt: repairAttempt + 1,
           });
         }
       }
-    }
 
-    // 6. If clicking Submit opened a secondary "Confirm & Send" dialog button, click it once and verify
-    if (
-      allowFormatFixRetry &&
-      analysis?.state === 'click_action' &&
-      analysis.targetButtonId &&
-      aiCheck?.buttonMap?.has(analysis.targetButtonId)
-    ) {
-      const confirmBtn = aiCheck.buttonMap.get(analysis.targetButtonId);
-      if (confirmBtn && confirmBtn !== submitBtn && isElementVisible(confirmBtn)) {
-        dispatchHumanClick(confirmBtn);
-        return verifySubmissionOutcome({
-          profile,
-          application,
-          submitBtn: confirmBtn,
-          beforeUrl,
-          beforeInputCount,
-          taggedFieldMap,
-          totalFilled,
-          totalAttached,
-          allowFormatFixRetry: false,
-        });
+      // 6. If clicking Submit opened a secondary "Confirm & Send" dialog button, click it once and verify
+      if (
+        analysis?.state === 'click_action' &&
+        analysis.targetButtonId &&
+        aiCheck?.buttonMap?.has(analysis.targetButtonId)
+      ) {
+        const confirmBtn = aiCheck.buttonMap.get(analysis.targetButtonId);
+        if (confirmBtn && confirmBtn !== submitBtn && isElementVisible(confirmBtn)) {
+          dispatchHumanClick(confirmBtn);
+          return verifySubmissionOutcome({
+            profile,
+            application,
+            submitBtn: confirmBtn,
+            beforeUrl,
+            beforeInputCount,
+            taggedFieldMap,
+            totalFilled,
+            totalAttached,
+            repairAttempt: repairAttempt + 1,
+          });
+        }
       }
     }
 
@@ -3796,16 +4506,189 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   // ============================================================================
-  // 7. End-to-End Autonomous Apply Orchestrator
+  // 7. End-to-End Autonomous Apply Orchestrator (14 ATS Skills + Auto Google SSO)
   // ============================================================================
   function findEmbeddedAtsIframe() {
     if (window !== window.top) return null;
-    const iframes = Array.from(
-      document.querySelectorAll(
-        'iframe[src*="smartapply.indeed"], iframe[src*="apply.indeed"], iframe[src*="indeedapply"], iframe[name*="indeedapply" i], iframe[id*="indeedapply" i], iframe[src*="greenhouse.io/embed"], iframe#grnhse_iframe, iframe[src*="icims.com"], iframe[src*="workable.com"]'
-      )
+    const iframes = queryAllDeep(
+      document,
+      'iframe[src*="smartapply.indeed"], iframe[src*="apply.indeed"], iframe[src*="indeedapply"], iframe[name*="indeedapply" i], iframe[id*="indeedapply" i], iframe[src*="greenhouse.io/embed"], iframe#grnhse_iframe, iframe[src*="icims.com"], iframe[src*="workable.com"]'
     );
     return iframes.find((f) => isElementVisible(f)) || null;
+  }
+
+  function hasOpenApplicationModal() {
+    const adapter = getActiveAdapter();
+    const selectors = [
+      adapter?.modalSelectors || '',
+      '.jobs-easy-apply-modal',
+      '[data-test-modal-id="easy-apply-modal"]',
+      '.chatbot_DrawerContentWrapper',
+      '[data-automation-id="applyModal"]',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const modals = queryAllDeep(document, selectors);
+    return modals.some((m) => {
+      if (!isElementVisible(m)) return false;
+      if (typeof adapter?.isGenuineModal === 'function' && adapter.modalSelectors) {
+        try {
+          if (m.matches?.(adapter.modalSelectors)) return adapter.isGenuineModal(m);
+        } catch {
+          // ignore
+        }
+      }
+      return true;
+    });
+  }
+
+  function getActiveStepHeading(root = document) {
+    const scope = root && root !== document ? root : document;
+    const headingNodes = queryAllDeep(
+      scope,
+      'h1, h2, h3, [id*="jobs-apply-header" i], [data-automation-id=" progressBar"], .artdeco-completeness-meter-linear__progress-element, [aria-label*="progress" i], [class*="step-title" i], [class*="stepHeader" i]'
+    );
+    for (const h of headingNodes) {
+      if (!isElementVisible(h)) continue;
+      const t = (
+        h.innerText ||
+        h.textContent ||
+        h.getAttribute('aria-valuenow') ||
+        h.getAttribute('aria-label') ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (t) return t.slice(0, 120);
+    }
+    return '';
+  }
+
+  function buildQuickControlSignature(root = document) {
+    const nodes = queryAllDeep(
+      root,
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, [role="combobox"], [role="radiogroup"]'
+    )
+      .filter((el) => !isNonApplicationChromeControl(el) && isControlOrLabelVisible(el))
+      .slice(0, 10);
+    return nodes
+      .map((el) => `${el.tagName}:${el.id || el.name || getCleanFieldLabel(el).slice(0, 24)}`)
+      .join('|');
+  }
+
+  function detectPortalLoginGate(scope = document) {
+    const host = window.location.hostname.toLowerCase();
+    const pathAndQuery = `${window.location.pathname}${window.location.search}`.toLowerCase();
+
+    // Never treat an active multi-field job application form (without password or with >= 6 application fields) as a login gate
+    const visiblePasswords = queryAllDeep(scope, 'input[type="password"]').filter((p) =>
+      isElementVisible(p)
+    );
+    const inputCount = countVisibleFormInputs(scope);
+
+    if (
+      host.includes('linkedin.com') &&
+      (pathAndQuery.includes('/authwall') ||
+        pathAndQuery.includes('/login') ||
+        pathAndQuery.includes('/uas/login') ||
+        (!findInitialApplyTrigger() &&
+          !hasOpenApplicationModal() &&
+          Boolean(
+            queryOneDeep(
+              document,
+              'a.nav__button-secondary[href*="login"], form.login__form, .sign-in-form, [data-id="sign-in-form"]'
+            )
+          )))
+    ) {
+      return { isLoginGate: true, reason: 'LinkedIn sign-in gate' };
+    }
+
+    if (visiblePasswords.length > 0 && inputCount <= 5) {
+      return { isLoginGate: true, reason: 'Portal sign-in / password gate' };
+    }
+
+    if (
+      !hasGenuineApplicationFormOnScreen() &&
+      !findInitialApplyTrigger() &&
+      /\b(\/login|\/signin|\/sign-in|\/authwall|\/uas\/login|\/account\/login|\/users\/sign_in|\/candidate\/login)\b/i.test(
+        pathAndQuery
+      )
+    ) {
+      return { isLoginGate: true, reason: 'Portal sign-in URL gate' };
+    }
+
+    // Check if a sign-in modal/dialog popped up over the page (e.g. Naukri / Glassdoor / Wellfound / Cutshort login modal)
+    const dialogs = queryAllDeep(
+      document,
+      '[role="dialog"], [aria-modal="true"], .modal, [class*="login-modal" i], [class*="auth-modal" i], [class*="signin" i]'
+    ).filter((d) => isElementVisible(d) && countVisibleFormInputs(d) <= 4);
+
+    for (const dlg of dialogs) {
+      if (hasOpenApplicationModal() && dlg.matches?.('.jobs-easy-apply-modal')) continue;
+      const dlgHeading = (
+        dlg.querySelector('h1, h2, h3, [class*="title" i], [class*="header" i]')?.textContent || ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (
+        /\b(sign\s*in|log\s*in|login|welcome\s+back|continue\s+to\s+apply|sign\s*up\s+to\s+apply|create\s+an?\s+account\s+to\s+apply)\b/i.test(
+          dlgHeading
+        )
+      ) {
+        return { isLoginGate: true, reason: `Portal login modal (${dlgHeading.slice(0, 40)})` };
+      }
+    }
+
+    return { isLoginGate: false, reason: '' };
+  }
+
+  async function attemptAutomaticGoogleSsoLogin(application) {
+    const hostKey = `rp_google_sso_ts::${window.location.hostname.toLowerCase()}`;
+    try {
+      const prevTs = Number(sessionStorage.getItem(hostKey) || '0');
+      // Prevent loop if Google SSO was already clicked on this domain within the last 2.5 minutes
+      if (prevTs && Date.now() - prevTs < 150000) {
+        return { attempted: false };
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    let ssoBtn = findGoogleSsoButtonOnPage(document);
+    if (!ssoBtn) return { attempted: false };
+
+    // If findGoogleSsoButton returned a cross-origin Google GSI iframe, check for an interactive parent wrapper; cross-origin iframes ignore synthetic .click()
+    if (ssoBtn.tagName === 'IFRAME') {
+      const clickableWrapper = ssoBtn.closest('button, a[href], [role="button"]');
+      if (clickableWrapper && isElementVisible(clickableWrapper)) {
+        ssoBtn = clickableWrapper;
+      } else {
+        return { attempted: false };
+      }
+    }
+
+    try {
+      sessionStorage.setItem(hostKey, String(Date.now()));
+    } catch {
+      // ignore
+    }
+
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'CONTENT_STARTING_GOOGLE_SSO',
+        applicationId: application?.id || '',
+      });
+    } catch {
+      // ignore
+    }
+
+    const btnLabel = (extractCleanButtonTexts(ssoBtn)[0] || 'Continue with Google').slice(0, 44);
+    showBanner(`Login required — automatically clicking "${btnLabel}"...`, 'green');
+    await humanPause(650, 1250);
+    dispatchHumanClick(ssoBtn);
+    await sleep(2800);
+
+    return { attempted: true, status: 'awaiting_google_sso' };
   }
 
   async function checkPopupTabTransferred(application) {
@@ -3821,24 +4704,51 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     }
   }
 
+  async function preScrollFormToMountFields(root = document) {
+    try {
+      const containers = queryAllDeep(
+        root !== document ? root : document,
+        '.jobs-easy-apply-content, .artdeco-modal__content, [class*="ia-BasePage" i], [class*="modal-body" i]'
+      ).filter((c) => isElementVisible(c));
+
+      for (const c of containers) {
+        if (c.scrollHeight > c.clientHeight + 80 && typeof c.scrollTo === 'function') {
+          c.scrollTo({ top: c.scrollHeight, behavior: 'instant' });
+          await sleep(140);
+          c.scrollTo({ top: 0, behavior: 'instant' });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   function scrollFormToRevealActions(root = document) {
     try {
       if (root && root !== document && typeof root.scrollTo === 'function') {
         root.scrollTo({ top: root.scrollHeight, behavior: 'instant' });
       }
-      const scrollableModalBody = (root !== document ? root : document).querySelector(
+      const scrollableBodies = queryAllDeep(
+        root !== document ? root : document,
         '.jobs-easy-apply-content, .artdeco-modal__content, [class*="ia-BasePage" i], [class*="modal-body" i]'
       );
-      if (scrollableModalBody && typeof scrollableModalBody.scrollTo === 'function') {
-        scrollableModalBody.scrollTo({
-          top: scrollableModalBody.scrollHeight,
+      for (const bodyEl of scrollableBodies) {
+        if (bodyEl && typeof bodyEl.scrollTo === 'function') {
+          bodyEl.scrollTo({
+            top: bodyEl.scrollHeight,
+            behavior: 'instant',
+          });
+        }
+      }
+      if (root === document) {
+        window.scrollTo({
+          top: Math.max(
+            document.body?.scrollHeight || 0,
+            document.documentElement?.scrollHeight || 0
+          ),
           behavior: 'instant',
         });
       }
-      window.scrollTo({
-        top: Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0),
-        behavior: 'instant',
-      });
     } catch {
       // ignore scroll restrictions
     }
@@ -3847,7 +4757,8 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   async function waitForStepContentSettle(maxWaitMs = 3600) {
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
-      const busy = document.querySelector(
+      const busy = queryOneDeep(
+        document,
         '[aria-busy="true"], .artdeco-loader, [class*="ia-Loading" i], [class*="skeleton" i], [data-testid*="loading" i]'
       );
       if (!busy || !isElementVisible(busy)) {
@@ -3865,33 +4776,34 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         detectRecruiterEmailPopup() ||
         detectCaptchaOrOtpGate() ||
         findEmbeddedAtsIframe() ||
+        hasOpenApplicationModal() ||
         findInitialApplyTrigger() ||
         countVisibleFormInputs() >= 2
       ) {
         return;
       }
-      const { submitBtn, nextBtn } = findFormActionButtons(getActiveFormRoot());
+      const activeRoot = getActiveFormRoot();
+      const { submitBtn, nextBtn } = findFormActionButtons(activeRoot, {
+        hasFormControls: activeRoot !== document || countVisibleFormInputs(activeRoot) > 0,
+      });
       if (submitBtn || nextBtn) return;
 
       const bodyLower = (document.body?.innerText || '').slice(0, 4000).toLowerCase();
       if (bodyLower.includes('no longer accepting applications')) return;
 
-      const hasVisiblePwd = Array.from(document.querySelectorAll('input[type="password"]')).some(
-        (p) => isElementVisible(p)
-      );
-      if (hasVisiblePwd) return;
+      if (detectPortalLoginGate().isLoginGate) return;
 
       await sleep(420);
     }
   }
 
-  async function waitForActionButtonsReady(maxWaitMs = 5600) {
+  async function waitForActionButtonsReady(maxWaitMs = 5600, options = {}) {
     const start = Date.now();
     let latest = { submitBtn: null, nextBtn: null, disabledSubmitBtn: null };
 
     while (Date.now() - start < maxWaitMs) {
       const root = getActiveFormRoot();
-      latest = findFormActionButtons(root);
+      latest = findFormActionButtons(root, options);
       if (latest.submitBtn || latest.nextBtn) {
         return latest;
       }
@@ -3905,7 +4817,9 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
   }
 
   function detectRateLimitOr429Page() {
-    if (countVisibleFormInputs() > 0 || findInitialApplyTrigger()) return false;
+    if (countVisibleFormInputs() > 0 || findInitialApplyTrigger() || hasOpenApplicationModal()) {
+      return false;
+    }
     const title = (document.title || '').toLowerCase();
     const text = (document.body?.innerText || '').slice(0, 3200).toLowerCase();
     return /\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit\s*exceeded|error\s*1015|you\s*are\s*being\s*rate\s*limited|unusual\s*traffic\s*from\s*your\s*computer|access\s*temporarily\s*blocked)\b/i.test(
@@ -3917,7 +4831,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     if (window !== window.top) {
       const subHost = window.location.hostname.toLowerCase();
       const isAtsFrame =
-        /(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|darwinbox)/i.test(
+        /(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|recruitee\.com|applytojob\.com|darwinbox)/i.test(
           subHost
         ) || countVisibleFormInputs() >= 2;
       if (!isAtsFrame) {
@@ -3931,6 +4845,19 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     activeApplyRunInProgress = true;
 
     try {
+      // If worker tab navigated directly onto accounts.google.com during a redirect-based Google SSO flow, select user's Gmail automatically!
+      if (window.location.hostname.includes('accounts.google.com')) {
+        const assistRes = await handleGoogleAccountChooserAssist(profile?.email || '');
+        if (assistRes?.reason === 'human_verification_needed') {
+          return {
+            status: 'needs_human_click',
+            notes: 'Google Sign-In verification required once in Chrome — tab kept open.',
+            closeTab: false,
+          };
+        }
+        return { status: 'awaiting_google_sso' };
+      }
+
       // Wait for SPA job details / Apply button / SmartApply step to finish hydrating in background tabs
       await waitForPortalPageHydration(6000);
 
@@ -3991,24 +4918,6 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         };
       }
 
-      // Check LinkedIn logged-out authwall
-      if (
-        host.includes('linkedin.com') &&
-        (window.location.pathname.includes('/authwall') ||
-          window.location.pathname.includes('/login') ||
-          (!findInitialApplyTrigger(application) &&
-            Boolean(
-              document.querySelector('a.nav__button-secondary[href*="login"], form.login__form')
-            )))
-      ) {
-        showBanner('Sign in to LinkedIn once in Chrome so RolePilot can apply.', 'amber');
-        return {
-          status: 'needs_human_click',
-          notes: 'LinkedIn sign-in required in Chrome.',
-          closeTab: false,
-        };
-      }
-
       // 2. Embedded cross-origin ATS iframe already open on page (e.g. Indeed SmartApply or Greenhouse embed)?
       if (findEmbeddedAtsIframe()) {
         return { status: 'delegate_to_iframe' };
@@ -4044,15 +4953,17 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         };
       }
 
-      // 5. Login wall check
-      const visiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some(
-        (p) => isElementVisible(p)
-      );
-      if (visiblePassword && countVisibleFormInputs() <= 3 && !findInitialApplyTrigger(application)) {
-        showBanner('Portal sign-in required — marked & moving to next jobs.', 'amber');
+      // 5. Upfront Login Gate -> Automatically attempt "Continue with Google" / "Sign in with Google"!
+      const upfrontLogin = detectPortalLoginGate(document);
+      if (upfrontLogin.isLoginGate) {
+        const ssoAttempt = await attemptAutomaticGoogleSsoLogin(application);
+        if (ssoAttempt.attempted) {
+          return { status: ssoAttempt.status };
+        }
+        showBanner(`${upfrontLogin.reason} — sign in once in this open tab.`, 'amber');
         return {
           status: 'needs_human_click',
-          notes: 'Portal account sign-in required on this site.',
+          notes: `${upfrontLogin.reason} (no automatic Google sign-in button available).`,
           closeTab: false,
         };
       }
@@ -4069,12 +4980,13 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
               snippet
             ) ||
             Boolean(
-              r.querySelector(
+              queryOneDeep(
+                r,
                 '[aria-busy="true"], [data-automation-id*="loading" i], [class*="loading-spinner" i], [class*="progressBar" i]'
               )
             );
           if (!isParsingBusy) {
-            const { nextBtn } = findFormActionButtons(r);
+            const { nextBtn } = findFormActionButtons(r, { hasFormControls: true });
             if (hasGenuineApplicationFormOnScreen() || nextBtn) {
               return;
             }
@@ -4109,7 +5021,13 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         let directFileInp = null;
         if (choice.el.tagName === 'LABEL') {
           const forId = choice.el.getAttribute('for');
-          const linked = forId ? document.getElementById(forId) : null;
+          const rootNode = choice.el.getRootNode?.() || document;
+          const linked =
+            forId && typeof rootNode.getElementById === 'function'
+              ? rootNode.getElementById(forId)
+              : forId
+                ? document.getElementById(forId)
+                : null;
           directFileInp =
             (linked && linked.type === 'file' ? linked : null) ||
             choice.el.querySelector('input[type="file"]:not([disabled])');
@@ -4167,13 +5085,12 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             // If still on a dedicated 1-field "Upload Your Resume" modal/step, click its "Continue" / "Next" / "Start Application" button!
             const uploadRoot = getActiveFormRoot();
             if (countVisibleFormInputs(uploadRoot) <= 2) {
-              const { nextBtn } = findFormActionButtons(uploadRoot);
+              const { nextBtn } = findFormActionButtons(uploadRoot, { hasFormControls: true });
               const confirmUploadBtn =
                 nextBtn ||
-                Array.from(
-                  uploadRoot.querySelectorAll(
-                    'button[data-automation-id="bottom-navigation-next-button"], button, input[type="submit"], input[type="button"], [role="button"]'
-                  )
+                queryAllDeep(
+                  uploadRoot,
+                  'button[data-automation-id="bottom-navigation-next-button"], button, input[type="submit"], input[type="button"], [role="button"]'
                 ).find((b) => {
                   if (!isElementVisible(b) || isButtonDisabled(b)) return false;
                   if (isInsideNonApplicationSection(b)) return false;
@@ -4201,11 +5118,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             return { handled: true, resumeUploaded: true };
           }
 
-          // If clicking "Autofill with Resume" opened a Portal Sign-In / Create Account screen (e.g. logged-out Workday), stop polling so password check reports it cleanly
-          const pwdMounted = Array.from(document.querySelectorAll('input[type="password"]')).some(
-            (p) => isElementVisible(p)
-          );
-          if (pwdMounted && countVisibleFormInputs() <= 5) {
+          if (detectPortalLoginGate(document).isLoginGate) {
             break;
           }
 
@@ -4217,11 +5130,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         return { handled: true, resumeUploaded: resumeUploadedInPopup };
       };
 
-      const hasOpenModal = Boolean(
-        document.querySelector(
-          '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .chatbot_DrawerContentWrapper'
-        )
-      );
+      const hasOpenModal = hasOpenApplicationModal();
       const upfrontResumeChoice = !hasOpenModal ? findApplyMethodChoiceAction(new Set(), false) : null;
       const dedicatedPortalTrigger =
         !hasOpenModal && upfrontResumeChoice?.kind !== 'apply_with_resume'
@@ -4276,35 +5185,39 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
               return { status: directChoiceOutcome.earlyStatus };
             }
           } else {
-            // Case 2: Click Main-Job Apply button, then watch for "Apply with Resume" vs "Apply Manually" popup!
+            // Case 2: Click Main-Job Apply button, then watch for Shadow DOM Easy Apply modal, login modal, or "Apply with Resume" popup!
             const btnLabel = (extractCleanButtonTexts(trigger.el)[0] || 'Apply').slice(0, 40);
             showBanner(`RolePilot clicking main "${btnLabel}" button...`, 'green');
 
-            await humanPause(1100, 2200);
+            await humanPause(950, 1850);
             dispatchHumanClick(trigger.el);
 
             const clickedChoiceEls = new Set([trigger.el]);
             const waitStart = Date.now();
-            while (Date.now() - waitStart < 5600) {
-              await sleep(550);
+            while (Date.now() - waitStart < 5800) {
+              await sleep(520);
 
               if (await checkPopupTabTransferred(application)) {
                 return { status: 'awaiting_popup_tab' };
               }
 
               if (window.location.href !== beforeClickUrl && !hasGenuineApplicationFormOnScreen()) {
-                // Give new SPA route a moment to mount its popup or application form
-                await sleep(950);
+                await sleep(900);
               }
 
               if (findEmbeddedAtsIframe()) {
                 return { status: 'delegate_to_iframe' };
               }
 
+              // If clicking Apply opened LinkedIn Easy Apply modal (including inside #interop-outlet.shadowRoot), break immediately into Phase B!
+              if (hasOpenApplicationModal()) {
+                await sleep(350);
+                break;
+              }
+
               // Smart Post-Apply Popup Handler: ALWAYS prefers "Apply with Resume" / "Autofill with Resume" over "Apply Manually"!
               const popupChoice = findApplyMethodChoiceAction(clickedChoiceEls, true);
               if (popupChoice?.el) {
-                // Give 1 quick extra tick if only "Apply Manually" appeared in the first 900ms while "Autofill with Resume" finishes rendering
                 if (
                   popupChoice.kind === 'apply_manually_fallback' &&
                   Date.now() - waitStart < 950
@@ -4335,9 +5248,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
               if (
                 detectRecruiterEmailPopup() ||
                 detectPositiveSubmissionConfirmation(beforeClickUrl) ||
-                document.querySelector(
-                  '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .chatbot_DrawerContentWrapper'
-                ) ||
+                detectPortalLoginGate(document).isLoginGate ||
                 hasGenuineApplicationFormOnScreen() ||
                 (window.location.href !== beforeClickUrl && countVisibleFormInputs() >= 2)
               ) {
@@ -4363,11 +5274,13 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             return { status: 'delegate_to_iframe' };
           }
 
-          // Re-check if clicking Apply / Autofill with Resume navigated to a Portal Sign-In / Password screen (e.g. Workday or SAP Talent Community login)
-          const postClickPassword = Array.from(
-            document.querySelectorAll('input[type="password"]')
-          ).some((p) => isElementVisible(p));
-          if (postClickPassword && countVisibleFormInputs() <= 5) {
+          // Re-check if clicking Apply navigated to or opened a Portal Sign-In gate -> auto-click Google SSO!
+          const postClickLogin = detectPortalLoginGate(document);
+          if (postClickLogin.isLoginGate) {
+            const ssoPostClick = await attemptAutomaticGoogleSsoLogin(application);
+            if (ssoPostClick.attempted) {
+              return { status: ssoPostClick.status };
+            }
             showBanner('Portal account sign-in required — tab left open & moving on.', 'amber');
             return {
               status: 'needs_human_click',
@@ -4407,7 +5320,8 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
 
       // Naukri chatbot drawer if already open
       if (host.includes('naukri.com')) {
-        const drawer = document.querySelector(
+        const drawer = queryOneDeep(
+          document,
           '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"]'
         );
         if (drawer && isElementVisible(drawer)) {
@@ -4424,7 +5338,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
       }
 
-      // 7. Phase B: Multi-Step Wizard (up to 16 distinct steps, strictly bounded to <= 3 tries on any stalled step!)
+      // 7. Phase B: Multi-Step Wizard (Read & Fill ALL Fields -> Click Next/Review/Submit -> Detect Errors -> Repair & Retry)
       let totalFilled = 0;
       let totalAttached = 0;
       let lastDisabledSubmitBtn = null;
@@ -4487,7 +5401,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         }
 
         // If an "Apply with Resume" / "Autofill with Resume" choice popup appeared late right as Phase B started, handle it cleanly!
-        if (wizardStep === 0 && !hasGenuineApplicationFormOnScreen()) {
+        if (wizardStep === 0 && !hasOpenApplicationModal() && !hasGenuineApplicationFormOnScreen()) {
           const latePopupChoice = findApplyMethodChoiceAction(new Set(), true);
           if (latePopupChoice?.el) {
             const lateOutcome = await executeApplyMethodChoiceAndStartForm(latePopupChoice);
@@ -4497,12 +5411,13 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           }
         }
 
-        // Check if current step is a Portal Sign-In / Create Account password gate (e.g. Workday after clicking Autofill with Resume)
-        const stepPwdRoot = getActiveFormRoot();
-        const stepHasPassword = Array.from(
-          stepPwdRoot.querySelectorAll('input[type="password"]')
-        ).some((p) => isElementVisible(p));
-        if (stepHasPassword && countVisibleFormInputs(stepPwdRoot) <= 5) {
+        // Check if current step is a Portal Sign-In gate -> attempt automatic Google SSO before pausing!
+        const stepLoginGate = detectPortalLoginGate(getActiveFormRoot());
+        if (stepLoginGate.isLoginGate) {
+          const ssoMid = await attemptAutomaticGoogleSsoLogin(application);
+          if (ssoMid.attempted) {
+            return { status: ssoMid.status };
+          }
           const pwdGateMsg =
             'Portal account sign-in / registration required — kept this 1 tab open for your sign-in.';
           showBanner(pwdGateMsg, 'amber');
@@ -4513,11 +5428,25 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           };
         }
 
+        // Allow async modal/step inputs up to 1.4s to finish mounting before scanning fields
+        const mountPollStart = Date.now();
+        while (
+          Date.now() - mountPollStart < 1400 &&
+          countVisibleFormInputs(getActiveFormRoot()) === 0
+        ) {
+          await sleep(280);
+        }
+
+        await preScrollFormToMountFields(getActiveFormRoot());
+
+        // Read & fill EVERY control on the visible step BEFORE searching for Next / Review / Submit buttons!
         const stepFill = await fillAndValidateVisibleForm(profile, application);
         totalFilled += stepFill.filledCount;
         totalAttached = Math.max(totalAttached, stepFill.attachedCount);
 
-        const currentFingerprint = `${window.location.href}|${stepFill.totalControlsCount}|${Array.from(
+        const activeRootNow = getActiveFormRoot();
+        const stepHeadingNow = getActiveStepHeading(activeRootNow);
+        const currentFingerprint = `${window.location.href}|${stepHeadingNow}|${stepFill.totalControlsCount}|${Array.from(
           stepFill.taggedFieldMap.values()
         )
           .slice(0, 8)
@@ -4589,8 +5518,18 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         const root = getActiveFormRoot();
         scrollFormToRevealActions(root);
 
-        // Wait up to 5.6s for bottom action buttons (e.g. Indeed Review step "Submit your application") to finish mounting & enabling!
-        let { submitBtn, nextBtn, disabledSubmitBtn } = await waitForActionButtonsReady(5600);
+        const hasFormControls =
+          root !== document ||
+          hasOpenApplicationModal() ||
+          hasGenuineApplicationFormOnScreen() ||
+          stepFill.totalControlsCount > 0 ||
+          totalFilled > 0 ||
+          totalAttached > 0;
+
+        // Wait up to 5.6s for bottom action buttons (Next / Review / Submit) to finish mounting & enabling!
+        let { submitBtn, nextBtn, disabledSubmitBtn } = await waitForActionButtonsReady(5600, {
+          hasFormControls,
+        });
         if (disabledSubmitBtn) lastDisabledSubmitBtn = disabledSubmitBtn;
 
         // Re-check CAPTCHA/Turnstile in case it mounted above "Submit your application" during the review step!
@@ -4598,7 +5537,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (lateGate && lateGate !== 'PORTAL_LIMIT') {
           showBanner(`Paused for human verification: ${lateGate}`, 'amber');
           return {
-            status: 'needs_human_click',
+            status: lateGate === 'PORTAL_LIMIT' ? 'skipped_portal_limit' : 'needs_human_click',
             notes: lateGate,
             closeTab: false,
           };
@@ -4654,7 +5593,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
           const beforeInputCount = countVisibleFormInputs(root);
           const submitLabel = (extractCleanButtonTexts(submitBtn)[0] || 'Submit').slice(0, 42);
           showBanner(`Clicking "${submitLabel}" & verifying confirmation...`, 'green');
-          await humanPause(950, 1850);
+          await humanPause(850, 1650);
           dispatchHumanClick(submitBtn);
 
           return verifySubmissionOutcome({
@@ -4666,54 +5605,164 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             taggedFieldMap: stepFill.taggedFieldMap,
             totalFilled,
             totalAttached,
-            allowFormatFixRetry: true,
+            repairAttempt: 0,
           });
         }
 
         if (nextBtn) {
           const beforeStepUrl = window.location.href;
-          const beforeStepErrors = collectVisibleFormErrors(root);
-          await humanPause(850, 1650);
+          const beforeHeading = getActiveStepHeading(root);
+          const beforeCtrlSig = buildQuickControlSignature(root);
+          const nextLabel = (extractCleanButtonTexts(nextBtn)[0] || 'Next').slice(0, 38);
+          showBanner(`Filled step ${wizardStep + 1} — clicking "${nextLabel}"...`, 'green');
+
+          await humanPause(750, 1450);
           dispatchHumanClick(nextBtn);
-          await sleep(2200);
+          await sleep(1850);
           await waitForStepContentSettle(3600);
 
-          let afterStepErrors = collectVisibleFormErrors(getActiveFormRoot());
+          if (detectPositiveSubmissionConfirmation(beforeStepUrl)) {
+            showBanner('Verified: application submitted!', 'green');
+            return {
+              status: 'applied_form',
+              notes: `Verified submitted (${totalFilled} fields + Resume PDF).`,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: true,
+            };
+          }
 
-          if (afterStepErrors.length > beforeStepErrors.length) {
+          let activeTaggedMap = stepFill.taggedFieldMap;
+          let afterRoot = getActiveFormRoot();
+          let afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
+          let stepStalled =
+            window.location.href === beforeStepUrl &&
+            getActiveStepHeading(afterRoot) === beforeHeading &&
+            buildQuickControlSignature(afterRoot) === beforeCtrlSig;
+
+          // Up to 2 closed-loop repair rounds if clicking Next surfaced validation errors or failed to advance!
+          for (
+            let fixRound = 0;
+            fixRound < 2 && (afterStepErrors.length > 0 || stepStalled);
+            fixRound += 1
+          ) {
             const stepCheck = await askAiForActionOrVerification(
               'verify_submit',
               application,
-              getActiveFormRoot(),
+              afterRoot,
               beforeStepUrl,
-              stepFill.taggedFieldMap
+              activeTaggedMap
             );
+
+            if (
+              Array.isArray(stepCheck?.analysis?.missingQuestions) &&
+              stepCheck.analysis.missingQuestions.length > 0
+            ) {
+              const qSummary = stepCheck.analysis.missingQuestions
+                .slice(0, 3)
+                .map((q) => q.question)
+                .join('; ');
+              renderMissingDetailsOverlay(application, stepCheck.analysis.missingQuestions);
+              showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
+              return {
+                status: 'needs_human_click',
+                notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+                missingQuestions: stepCheck.analysis.missingQuestions,
+                filledCount: totalFilled,
+                attachedCount: totalAttached,
+                closeTab: false,
+              };
+            }
+
             let stepFixed = false;
             if (Array.isArray(stepCheck?.analysis?.fieldFixes)) {
               for (const fix of stepCheck.analysis.fieldFixes) {
-                const entry = stepFill.taggedFieldMap.get(fix.fieldId);
+                const entry = activeTaggedMap.get(fix.fieldId);
                 if (entry && (await applyTaggedControlFix(entry, fix.fixedValue))) {
                   stepFixed = true;
                 }
               }
             }
-            if (stepFixed && isElementVisible(nextBtn) && !isButtonDisabled(nextBtn)) {
-              showBanner('Auto-fixed step validation error — continuing...', 'green');
-              await humanPause(550, 950);
-              dispatchHumanClick(nextBtn);
-              await sleep(2200);
-              afterStepErrors = collectVisibleFormErrors(getActiveFormRoot());
+
+            // Re-scan in case clicking Next newly revealed an unanswered conditional field
+            const repairFill = await fillAndValidateVisibleForm(profile, application);
+            if (repairFill.filledCount > 0) {
+              totalFilled += repairFill.filledCount;
+              stepFixed = true;
             }
-            if (afterStepErrors.length > beforeStepErrors.length && wizardStep >= 2) {
-              const errMsg = stepCheck?.analysis?.errorSummary || afterStepErrors[0];
-              showBanner(`Form step validation error: ${errMsg}`, 'red');
+            if (repairFill.taggedFieldMap?.size) {
+              activeTaggedMap = repairFill.taggedFieldMap;
+            }
+            if (repairFill.missingQuestions.length > 0) {
+              const qSummary = repairFill.missingQuestions
+                .slice(0, 3)
+                .map((q) => q.question)
+                .join('; ');
+              renderMissingDetailsOverlay(application, repairFill.missingQuestions);
+              showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
               return {
                 status: 'needs_human_click',
-                notes: `Form step validation error: ${errMsg}`.slice(0, 500),
+                notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+                missingQuestions: repairFill.missingQuestions,
+                filledCount: totalFilled,
+                attachedCount: totalAttached,
                 closeTab: false,
               };
             }
+
+            if (!stepFixed) {
+              if (afterStepErrors.length > 0) {
+                const errMsg = stepCheck?.analysis?.errorSummary || afterStepErrors[0];
+                showBanner(`Form step validation error: ${errMsg}`, 'red');
+                return {
+                  status: 'needs_human_click',
+                  notes: `Form step validation error: ${errMsg}`.slice(0, 500),
+                  filledCount: totalFilled,
+                  attachedCount: totalAttached,
+                  closeTab: false,
+                };
+              }
+              break;
+            }
+
+            scrollFormToRevealActions(getActiveFormRoot());
+            const retryActions = findFormActionButtons(getActiveFormRoot(), {
+              hasFormControls: true,
+            });
+            const retryNext = retryActions.nextBtn || nextBtn;
+            if (!retryNext || !isElementVisible(retryNext) || isButtonDisabled(retryNext)) {
+              break;
+            }
+
+            showBanner(
+              `Auto-fixed step validation error (round ${fixRound + 1}/2) — continuing...`,
+              'green'
+            );
+            await humanPause(550, 950);
+            dispatchHumanClick(retryNext);
+            await sleep(1900);
+            await waitForStepContentSettle(3600);
+
+            afterRoot = getActiveFormRoot();
+            afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
+            stepStalled =
+              window.location.href === beforeStepUrl &&
+              getActiveStepHeading(afterRoot) === beforeHeading &&
+              buildQuickControlSignature(afterRoot) === beforeCtrlSig;
           }
+
+          if (afterStepErrors.length > 0 && stepStalled) {
+            const errMsg = afterStepErrors[0];
+            showBanner(`Form step validation error: ${errMsg}`, 'red');
+            return {
+              status: 'needs_human_click',
+              notes: `Form step validation error: ${errMsg}`.slice(0, 500),
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+
           continue;
         }
 
@@ -4732,7 +5781,18 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         };
       }
 
-      const finalErrors = collectVisibleFormErrors(document);
+      // Final check: did the page actually land on a login wall we can auto-solve via Google SSO?
+      const lateLogin = detectPortalLoginGate(document);
+      if (lateLogin.isLoginGate) {
+        const ssoLate = await attemptAutomaticGoogleSsoLogin(application);
+        if (ssoLate.attempted) {
+          return { status: ssoLate.status };
+        }
+      }
+
+      const finalErrors = collectVisibleFormErrors(getActiveFormRoot(), {
+        includeHtml5Invalid: false,
+      });
       if (finalErrors.length > 0) {
         const errNote = `Portal form validation error: ${finalErrors[0]}`;
         showBanner(errNote, 'red');
@@ -5390,10 +6450,88 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
     };
   }
 
+  async function handleGoogleAccountChooserAssist(preferredEmail = '') {
+    if (!window.location.hostname.includes('accounts.google.com')) {
+      return { ok: false, reason: 'not_google_accounts' };
+    }
+    await sleep(900);
+
+    // Never interfere if Google asks for a password, 2FA/Passkey, or CAPTCHA
+    const hasPasswordInput = Array.from(
+      document.querySelectorAll('input[type="password"]')
+    ).some((p) => isElementVisible(p));
+    if (hasPasswordInput || detectCaptchaOrOtpGate()) {
+      showBanner('Complete Google verification once in this tab to finish portal login.', 'amber');
+      return { ok: false, reason: 'human_verification_needed' };
+    }
+
+    const cleanTarget = String(preferredEmail || '').trim().toLowerCase();
+    const accountTiles = Array.from(
+      document.querySelectorAll('[data-identifier], [data-email]')
+    ).filter((el) => isElementVisible(el));
+
+    if (accountTiles.length > 0) {
+      let chosen = null;
+      if (cleanTarget) {
+        chosen = accountTiles.find((el) => {
+          const idVal = String(
+            el.getAttribute('data-identifier') || el.getAttribute('data-email') || ''
+          )
+            .trim()
+            .toLowerCase();
+          return idVal === cleanTarget;
+        });
+      }
+      if (!chosen) {
+        // Pick the first active signed-in Gmail tile (skip "Signed out" or "Use another account")
+        chosen = accountTiles.find((el) => {
+          const txt = (el.innerText || el.textContent || '').toLowerCase();
+          return !/\b(signed\s*out|use\s+another\s+account)\b/.test(txt);
+        });
+      }
+      if (chosen) {
+        dispatchHumanClick(chosen);
+        await sleep(1600);
+      }
+    }
+
+    // If an OAuth "Continue" / "Allow" confirmation screen is shown (with no password/2FA), click Continue
+    const hasPwdAfter = Array.from(document.querySelectorAll('input[type="password"]')).some((p) =>
+      isElementVisible(p)
+    );
+    if (!hasPwdAfter && !detectCaptchaOrOtpGate()) {
+      const continueBtn = Array.from(
+        document.querySelectorAll('#submit_approve_access, button, [role="button"]')
+      ).find((b) => {
+        if (!isElementVisible(b) || isButtonDisabled(b)) return false;
+        const t = extractCleanButtonTexts(b).join(' ');
+        return /^(continue|allow|continue\s+as\s+.+)$/i.test(t.trim());
+      });
+      if (continueBtn) {
+        dispatchHumanClick(continueBtn);
+        return { ok: true, action: 'clicked_oauth_continue' };
+      }
+    }
+
+    return { ok: accountTiles.length > 0, action: 'account_chooser_checked' };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '1.9.1' });
+      sendResponse({ ready: true, version: '2.0.0' });
       return false;
+    }
+
+    if (msg?.type === 'EXT_GOOGLE_OAUTH_ASSIST') {
+      (async () => {
+        try {
+          const res = await handleGoogleAccountChooserAssist(msg.email || '');
+          sendResponse(res);
+        } catch (err) {
+          sendResponse({ ok: false, error: String(err) });
+        }
+      })();
+      return true;
     }
 
     if (msg?.type === 'EXT_SCRAPE_JOB_OR_POST') {
@@ -5407,7 +6545,7 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
         if (!msg.silent) {
           if (scrapedList.jobs.length > 0) {
             showBanner(
-              `RolePilot detected ${scrapedList.jobs.length} job listings on ${scrapedList.portal} — filtering with Gemini AI...`,
+              `Detected ${scrapedList.jobs.length} job listings on ${scrapedList.portal} — filtering with Gemini AI...`,
               'green'
             );
           } else {
@@ -5451,10 +6589,10 @@ if (!window.__ROLEPILOT_CONTENT_V191__) {
             res?.status &&
             res.status !== 'navigating_to_form' &&
             res.status !== 'awaiting_popup_tab' &&
+            res.status !== 'awaiting_google_sso' &&
             res.status !== 'in_progress' &&
             res.status !== 'ignored_subframe'
           ) {
-            // Note: email_draft_ready already updated Firestore inside convertJobToEmailOutreach, and rate_limited_cooldown stays queued_form for tomorrow
             await chrome.runtime.sendMessage({
               type: 'CONTENT_REPORT_STATUS',
               applicationId: msg.application.id,
