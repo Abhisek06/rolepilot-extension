@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '1.8.2';
+const EXTENSION_VERSION = '1.9.0';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_JOB_APPLY_ATTEMPTS = 3;
 const DAILY_PORTAL_APPLY_CAP = 9;
@@ -679,6 +679,22 @@ async function delegateAutofillToAtsIframe(tabId, application) {
   }
 }
 
+function readJobPostedAtMs(job = {}) {
+  if (typeof job.postedAtMs === 'number' && job.postedAtMs > 0) return job.postedAtMs;
+  if (job.screeningAnswersJson) {
+    try {
+      const parsed = JSON.parse(job.screeningAnswersJson);
+      if (typeof parsed?.postedAtMs === 'number' && parsed.postedAtMs > 0) {
+        return parsed.postedAtMs;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof job.createdAt?._seconds === 'number') return job.createdAt._seconds * 1000;
+  return 0;
+}
+
 async function fillParallelPortalLanes() {
   const state = await getStoredState();
   if (!state.batchRunning) return;
@@ -690,9 +706,17 @@ async function fillParallelPortalLanes() {
       : { dateKey: todayKey, portalCounts: {}, companyCounts: {} };
   const attemptCounts = state.jobAttemptCounts || {};
 
-  const rawCandidates = (state.queue || []).filter(
-    (j) => j.status === 'queued_form' && j.jobUrl && !attemptedInCurrentBatch.has(j.id)
-  );
+  const SIX_HOURS_MS = 6 * 3600 * 1000;
+  const rawCandidates = (state.queue || [])
+    .filter((j) => j.status === 'queued_form' && j.jobUrl && !attemptedInCurrentBatch.has(j.id))
+    .sort((a, b) => {
+      const tsA = readJobPostedAtMs(a);
+      const tsB = readJobPostedAtMs(b);
+      const bucketA = Math.floor(tsA / SIX_HOURS_MS);
+      const bucketB = Math.floor(tsB / SIX_HOURS_MS);
+      if (bucketB !== bucketA) return bucketB - bucketA;
+      return (b.matchScore || 0) - (a.matchScore || 0) || tsB - tsA;
+    });
 
   let deferredForDailyCapCount = 0;
   const eligibleQueue = [];
@@ -905,6 +929,8 @@ function buildAutoScanPortalList(profile) {
     const naukriParams = new URLSearchParams();
     naukriParams.set('k', role);
     if (naukriCityParam) naukriParams.set('l', naukriCityParam);
+    naukriParams.set('sort', 'date');
+    naukriParams.set('jobAge', '7');
 
     portals.push({
       label: allRoles.length > 1 ? `Naukri — ${role}` : 'Naukri',
@@ -915,7 +941,7 @@ function buildAutoScanPortalList(profile) {
       label: allRoles.length > 1 ? `LinkedIn Jobs — ${role}` : 'LinkedIn Jobs',
       url: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
         `"${role}"`
-      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800${linkedInRemoteParam}`,
+      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800&sortBy=DD${linkedInRemoteParam}`,
     });
   }
 
@@ -930,6 +956,8 @@ function buildAutoScanPortalList(profile) {
     const overflowNaukriParams = new URLSearchParams();
     overflowNaukriParams.set('k', overflowRoles.join(', '));
     if (naukriCityParam) overflowNaukriParams.set('l', naukriCityParam);
+    overflowNaukriParams.set('sort', 'date');
+    overflowNaukriParams.set('jobAge', '7');
 
     portals.push({
       label: `Naukri — ${overflowRoles.join(', ')}`,
@@ -944,11 +972,11 @@ function buildAutoScanPortalList(profile) {
       label: `LinkedIn Jobs — ${overflowRoles.join(' / ')}`,
       url: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
         overflowBooleanOr
-      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800${linkedInRemoteParam}`,
+      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800&sortBy=DD${linkedInRemoteParam}`,
     });
   }
 
-  // 3. LinkedIn Hiring Posts across all saved titles (chunked up to 5 titles per Boolean OR search)
+  // 3. LinkedIn Hiring Posts across all saved titles (sorted by Latest date_posted + Past 1 Week!)
   for (let i = 0; i < allRoles.length; i += 5) {
     const chunk = allRoles.slice(i, i + 5);
     const orExpr =
@@ -960,11 +988,11 @@ function buildAutoScanPortalList(profile) {
           : 'LinkedIn Hiring Posts',
       url: `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(
         `"hiring" ${orExpr} "${onlyRemote ? 'remote' : primaryCity}"`
-      )}&origin=GLOBAL_SEARCH_HEADER`,
+      )}&sortBy=%22date_posted%22&datePosted=%22past-week%22&origin=GLOBAL_SEARCH_HEADER`,
     });
   }
 
-  // 4. Indeed India: use a SINGLE combined Boolean OR search tab across saved titles to prevent Indeed HTTP 429 rate limits!
+  // 4. Indeed India: single combined Boolean OR search sorted by Date (Newest First) + Last 7 Days (fromage=7)
   const indeedRoles = allRoles.slice(0, 6);
   const indeedOrExpr =
     indeedRoles.length > 1
@@ -977,7 +1005,7 @@ function buildAutoScanPortalList(profile) {
         : 'Indeed India',
     url: `https://in.indeed.com/jobs?q=${encodeURIComponent(
       indeedOrExpr
-    )}&l=${encodeURIComponent(onlyRemote ? 'Remote' : primaryCity)}`,
+    )}&l=${encodeURIComponent(onlyRemote ? 'Remote' : primaryCity)}&sort=date&fromage=7`,
   });
 
   // 5. Instahyre

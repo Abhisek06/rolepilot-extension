@@ -1,6 +1,6 @@
-// Companion Content Script v1.8.2
-if (!window.__ROLEPILOT_CONTENT_V182__) {
-  window.__ROLEPILOT_CONTENT_V182__ = true;
+// Companion Content Script v1.9.0
+if (!window.__ROLEPILOT_CONTENT_V190__) {
+  window.__ROLEPILOT_CONTENT_V190__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -4829,14 +4829,126 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
   function scrapeJobListFromPage() {
     const host = window.location.hostname.toLowerCase();
     const portal = detectPortalLabel();
-    const jobs = [];
+    const collected = [];
     const seenUrls = new Set();
     const seenRoleSignatures = new Set();
+    const nowMs = Date.now();
+    const MAX_CARD_AGE_DAYS = 7.5;
+
+    const parseCardFreshness = (card = null, jobUrl = '', explicitHint = '') => {
+      // 1. LinkedIn Activity URN Snowflake ID (exact publish epoch ms!)
+      const actMatch = String(jobUrl || '').match(/activity[:-](\d{18,20})/);
+      if (actMatch?.[1]) {
+        try {
+          const snowMs = Number(BigInt(actMatch[1]) >> 22n);
+          if (snowMs > 1577836800000 && snowMs <= nowMs + 2 * 86400000) {
+            const ageDays = Math.max(0, (nowMs - snowMs) / 86400000);
+            return { postedAtMs: snowMs, ageDays, postedText: `${Math.round(ageDays)}d ago` };
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 2. <time datetime="..."> attribute on LinkedIn Jobs / career boards
+      const timeEl = card?.querySelector?.('time[datetime]');
+      const dtAttr = timeEl?.getAttribute('datetime') || '';
+      if (dtAttr) {
+        const parsedDt = Date.parse(dtAttr);
+        if (Number.isFinite(parsedDt) && parsedDt > 1577836800000 && parsedDt <= nowMs + 2 * 86400000) {
+          const ageDays = Math.max(0, (nowMs - parsedDt) / 86400000);
+          return {
+            postedAtMs: parsedDt,
+            ageDays,
+            postedText: (timeEl.textContent || dtAttr).replace(/\s+/g, ' ').trim().slice(0, 60),
+          };
+        }
+      }
+
+      // 3. Dedicated portal date badge selectors or card text
+      const dateNode = card?.querySelector?.(
+        '.job-post-day, span.fleft.postedDate, [class*="post-date" i], [class*="postedDate" i], time, .job-search-card__listdate, .job-search-card__listdate--new, [data-testid="myJobsStateDate"], span.date, [data-automation-id="postedOn"], .update-components-actor__sub-description'
+      );
+      const rawProbe = (
+        explicitHint ||
+        dateNode?.textContent ||
+        (card?.innerText || '').slice(0, 500)
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const lower = rawProbe.toLowerCase();
+
+      let relDays = null;
+      let matchedBadge = '';
+
+      if (/\b(just\s*now|just\s*posted|moments?\s*ago|few\s*seconds?\s*ago|few\s*mins?\s*ago)\b/.test(lower)) {
+        relDays = 0.02;
+        matchedBadge = 'Just now';
+      } else if (/\b(few\s*hours?\s*ago)\b/.test(lower)) {
+        relDays = 0.12;
+        matchedBadge = 'Few hours ago';
+      } else if (/\b(posted\s*today|active\s*today|today)\b/.test(lower)) {
+        relDays = 0.2;
+        matchedBadge = 'Today';
+      } else if (/\b(posted\s*yesterday|yesterday)\b/.test(lower)) {
+        relDays = 1;
+        matchedBadge = '1 day ago';
+      } else {
+        const agoMatch =
+          lower.match(/(\d+)\+?\s*(minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\s*ago\b/) ||
+          lower.match(/\bposted\s+(\d+)\+?\s*(minute|min|hour|hr|day|week|wk|month|mo|year|yr)s?\b/) ||
+          (dateNode
+            ? lower.match(
+                /(?:^|\b)(\d+)\+?\s*(m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs)(?:\b|\s*[•·])/
+              )
+            : null);
+
+        if (agoMatch) {
+          const val = Number(agoMatch[1]);
+          const unit = agoMatch[2];
+          matchedBadge = agoMatch[0].trim();
+          if (Number.isFinite(val)) {
+            if (/^(m|min|mins|minute)$/.test(unit)) relDays = val / 1440;
+            else if (/^(h|hr|hrs|hour)$/.test(unit)) relDays = val / 24;
+            else if (/^(d|day|days)$/.test(unit)) relDays = val;
+            else if (/^(w|wk|wks|week|weeks)$/.test(unit)) relDays = val * 7;
+            else if (/^(mo|mos|month|months)$/.test(unit)) relDays = val * 30;
+            else if (/^(y|yr|yrs|year)$/.test(unit)) relDays = val * 365;
+          }
+        }
+      }
+
+      if (relDays !== null) {
+        return {
+          postedAtMs: Math.round(nowMs - relDays * 86400000),
+          ageDays: relDays,
+          postedText: matchedBadge,
+        };
+      }
+      return { postedAtMs: null, ageDays: null, postedText: '' };
+    };
+
+    const finalizeFreshSortedJobs = (maxOut = 26) => {
+      // Sort freshest/latest first; dated fresh listings (< 7.5d) come ahead of undated ones, preserving DOM order on ties
+      collected.sort((a, b) => {
+        const tsA = a.postedAtMs || 0;
+        const tsB = b.postedAtMs || 0;
+        if (tsB !== tsA) return tsB - tsA;
+        return a.domOrder - b.domOrder;
+      });
+      return collected.slice(0, maxOut).map(({ domOrder, ...rest }) => rest);
+    };
 
     const pushUniqueJob = (item, card = null, titleLink = null) => {
       if (!item.roleTitle || !item.jobUrl) return;
       const resolvedUrl = canonicalizeScrapedJobUrl(item.jobUrl, card, titleLink);
       if (!resolvedUrl) return;
+
+      const freshness = parseCardFreshness(card, resolvedUrl, item.postedText || '');
+      // Enforce <= 1 week (7 days) time limit whenever card/post age is visible!
+      if (freshness.ageDays !== null && freshness.ageDays > MAX_CARD_AGE_DAYS) {
+        return;
+      }
 
       const cleanRole = item.roleTitle.replace(/\s+/g, ' ').trim().slice(0, 180);
       const cleanComp = (item.company || '').replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -4854,7 +4966,8 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
       seenUrls.add(urlKey);
       if (roleSig) seenRoleSignatures.add(roleSig);
 
-      jobs.push({
+      collected.push({
+        domOrder: collected.length,
         roleTitle: cleanRole,
         company: cleanComp,
         location: cleanLoc,
@@ -4862,6 +4975,8 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
         jobUrl: resolvedUrl,
         recruiterEmail: (item.recruiterEmail || '').trim().slice(0, 200),
         sourcePortal: (item.sourcePortal || portal).slice(0, 60),
+        postedAtMs: freshness.postedAtMs,
+        postedText: freshness.postedText,
         description: (item.description || '').replace(/\s+/g, ' ').trim().slice(0, 1100),
       });
     };
@@ -4871,7 +4986,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
         '.srp-jobtuple-wrapper, .cust-job-tuple, article.jobTuple, [data-job-id]'
       );
       for (const card of cards) {
-        if (jobs.length >= 26) break;
+        if (collected.length >= 45) break;
         const titleLink =
           card.querySelector('a.title[href]') ||
           card.querySelector('a[href*="job-listings"]');
@@ -4905,8 +5020,8 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
           titleLink
         );
       }
-      if (jobs.length > 0) {
-        return { portal, pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
       }
     }
 
@@ -4915,7 +5030,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
         '.job-card-container, .jobs-search-results__list-item, li[data-occludable-job-id]'
       );
       for (const card of liCards) {
-        if (jobs.length >= 26) break;
+        if (collected.length >= 45) break;
         const link = card.querySelector('a[href*="/jobs/view/"]');
         if (!link) continue;
         const comp = card.querySelector(
@@ -4938,15 +5053,19 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
           link
         );
       }
-      if (jobs.length > 0) {
-        return { portal: 'LinkedIn Jobs', pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return {
+          portal: 'LinkedIn Jobs',
+          pageUrl: window.location.href,
+          jobs: finalizeFreshSortedJobs(26),
+        };
       }
 
       const postCards = document.querySelectorAll(
         'div[data-urn*="urn:li:activity:"], .feed-shared-update-v2, .reusable-search__result-container'
       );
       for (const post of postCards) {
-        if (jobs.length >= 22) break;
+        if (collected.length >= 36) break;
         const text = (post.innerText || '').replace(/\s+/g, ' ').trim();
         if (text.length < 40) continue;
         const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
@@ -4994,8 +5113,12 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
           jobLink
         );
       }
-      if (jobs.length > 0) {
-        return { portal: 'LinkedIn Post', pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return {
+          portal: 'LinkedIn Post',
+          pageUrl: window.location.href,
+          jobs: finalizeFreshSortedJobs(22),
+        };
       }
     }
 
@@ -5004,7 +5127,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
         '.job_seen_beacon, [data-jk], .resultContent, .tapItem'
       );
       for (const card of indeedCards) {
-        if (jobs.length >= 26) break;
+        if (collected.length >= 45) break;
         const titleLink =
           card.querySelector('h2.jobTitle a[href], a.jcs-JobTitle[href], a[data-jk][href]') ||
           (card.matches?.('a[data-jk][href], a.jcs-JobTitle[href]') ? card : null) ||
@@ -5031,8 +5154,8 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
           titleLink
         );
       }
-      if (jobs.length > 0) {
-        return { portal: 'Indeed', pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return { portal: 'Indeed', pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
       }
     }
 
@@ -5041,7 +5164,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
         '.employer-row, .opportunity-box, [ng-repeat*="opp"], .job-card'
       );
       for (const card of ihCards) {
-        if (jobs.length >= 26) break;
+        if (collected.length >= 45) break;
         const link =
           card.querySelector('a[href*="/job-"], a[href*="/candidate/opportunities"]') ||
           card.querySelector('a[href]');
@@ -5075,28 +5198,36 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
           link
         );
       }
-      if (jobs.length > 0) {
-        return { portal: 'Instahyre', pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return {
+          portal: 'Instahyre',
+          pageUrl: window.location.href,
+          jobs: finalizeFreshSortedJobs(26),
+        };
       }
     }
 
     if (host.includes('myworkdayjobs.com')) {
       const wdLinks = document.querySelectorAll('a[data-automation-id="jobTitle"][href]');
       for (const link of wdLinks) {
-        if (jobs.length >= 26) break;
+        if (collected.length >= 45) break;
         const card = link.closest('li') || link.parentElement;
         const loc = card?.querySelector('[data-automation-id="locations"]');
-        pushUniqueJob({
-          roleTitle: link.textContent || '',
-          company: '',
-          location: loc?.textContent || '',
-          listedComp: '',
-          jobUrl: link.href,
-          description: card?.innerText || link.textContent || '',
-        });
+        pushUniqueJob(
+          {
+            roleTitle: link.textContent || '',
+            company: '',
+            location: loc?.textContent || '',
+            listedComp: '',
+            jobUrl: link.href,
+            description: card?.innerText || link.textContent || '',
+          },
+          card,
+          link
+        );
       }
-      if (jobs.length > 0) {
-        return { portal, pageUrl: window.location.href, jobs };
+      if (collected.length > 0) {
+        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
       }
     }
 
@@ -5105,7 +5236,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
       /^(home|about|about us|sign in|log in|login|register|privacy|terms|cookie|contact|blog|press|investors|saved jobs|job alerts|benefits|culture|teams|locations|skip to|learn more|read more|apply now|view all)$/i;
 
     for (const a of anchors) {
-      if (jobs.length >= 26) break;
+      if (collected.length >= 45) break;
       const href = a.getAttribute('href') || '';
       if (!href || /^(mailto:|tel:|javascript:|#)/i.test(href)) continue;
 
@@ -5149,17 +5280,22 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
 
       if (urlLooksLikeJob && titleLooksLikeRole) {
         const cardText = (card?.innerText || rawTitle).replace(/\s+/g, ' ').trim();
-        pushUniqueJob({
-          roleTitle: rawTitle,
-          company: '',
-          location: '',
-          listedComp: '',
-          jobUrl: fullUrl,
-          description: cardText.slice(0, 700),
-        });
+        pushUniqueJob(
+          {
+            roleTitle: rawTitle,
+            company: '',
+            location: '',
+            listedComp: '',
+            jobUrl: fullUrl,
+            description: cardText.slice(0, 700),
+          },
+          card,
+          a
+        );
       }
     }
 
+    const jobs = finalizeFreshSortedJobs(26);
     const loginRequired =
       jobs.length === 0 &&
       (/\b(login|signin|sign-in|authwall|uas\/login|checkpoint)\b/i.test(
@@ -5179,7 +5315,7 @@ if (!window.__ROLEPILOT_CONTENT_V182__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '1.8.2' });
+      sendResponse({ ready: true, version: '1.9.0' });
       return false;
     }
 
