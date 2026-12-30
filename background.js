@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.0.0';
+const EXTENSION_VERSION = '2.1.0';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_JOB_APPLY_ATTEMPTS = 3;
 const DAILY_PORTAL_APPLY_CAP = 9;
@@ -9,6 +9,7 @@ const PER_JOB_WATCHDOG_MS = 115000;
 
 let autoScanCancelled = false;
 let currentAutoScanTabId = null;
+let internalTabCreationsInFlight = 0;
 
 const activeWorkers = new Map();
 const attemptedInCurrentBatch = new Set();
@@ -67,6 +68,16 @@ function deriveCompanyQuotaKey(job = {}) {
     .replace(/\b(private|pvt|limited|ltd|inc|corp|corporation|technologies|technology|software|solutions|india)\b/g, '')
     .replace(/[^a-z0-9]+/g, '')
     .slice(0, 48);
+}
+
+function extractHostKey(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl).trim());
+    if (!/^https?:$/i.test(u.protocol)) return '';
+    return u.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
 }
 
 function normalizeUrlForTabMatch(rawUrl = '') {
@@ -449,6 +460,23 @@ async function recordSuccessfulDailyApply(job, bucketKey) {
   await chrome.storage.local.set({ dailyApplyLedger: ledger });
 }
 
+function refreshWorkerWatchdog(worker) {
+  if (!worker || worker.settled) return;
+  if ((worker.redirectWatchdogResets || 0) >= 2) return;
+  worker.redirectWatchdogResets = (worker.redirectWatchdogResets || 0) + 1;
+  if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
+  worker.watchdogTimer = setTimeout(() => {
+    if (!worker.settled) {
+      void finishWorkerAndAdvance(worker, {
+        status: 'needs_human_click',
+        notes: `Timed out after 115s on redirected career site (attempt ${worker.attemptNumber || 1}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+        closeTab: false,
+        skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
+      });
+    }
+  }, PER_JOB_WATCHDOG_MS);
+}
+
 async function finishWorkerAndAdvance(
   worker,
   { status, notes = '', missingQuestions = null, closeTab = false, skipServerUpdate = false }
@@ -460,14 +488,18 @@ async function finishWorkerAndAdvance(
   if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
 
   activeWorkers.delete(worker.bucketKey);
-  bucketNextAllowedAt.set(
-    worker.bucketKey,
-    Date.now() + computeHumanPortalCooldownMs(worker.bucketKey)
-  );
+  if (!worker.isManualRun) {
+    bucketNextAllowedAt.set(
+      worker.bucketKey,
+      Date.now() + computeHumanPortalCooldownMs(worker.bucketKey)
+    );
+  }
 
   // If portal showed HTTP 429 / "Too Many Requests", pause this portal for the rest of today & leave job queued for tomorrow!
   if (status === 'rate_limited_cooldown') {
-    rateLimitedBucketsToday.add(worker.bucketKey);
+    if (!worker.isManualRun) {
+      rateLimitedBucketsToday.add(worker.bucketKey);
+    }
     if (worker.tabId) {
       setTimeout(async () => {
         try {
@@ -477,14 +509,16 @@ async function finishWorkerAndAdvance(
         }
       }, 1500);
     }
-    await setBatchMessage(
-      `Rate-limit shield activated on ${worker.bucketKey}: paused remaining ${worker.bucketKey} applications for today (kept queued for tomorrow).`
-    );
-    scheduleParallelDispatch(randomBetween(1200, 2600));
+    if (!worker.isManualRun) {
+      await setBatchMessage(
+        `Rate-limit shield activated on ${worker.bucketKey}: paused remaining ${worker.bucketKey} applications for today (kept queued for tomorrow).`
+      );
+      scheduleParallelDispatch(randomBetween(1200, 2600));
+    }
     return;
   }
 
-  if (status === 'applied_form') {
+  if (status === 'applied_form' && !worker.isManualRun) {
     await recordSuccessfulDailyApply(worker.application, worker.bucketKey);
   }
 
@@ -508,17 +542,18 @@ async function finishWorkerAndAdvance(
     }, 1500);
   }
 
-  const labelSummary =
-    status === 'applied_form'
-      ? `Verified Applied: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
-      : status === 'email_draft_ready'
-        ? `Converted to Recruiter Email Outreach: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
-        : status === 'archived'
-          ? `Removed job (${worker.application?.company || ''}) — moving to next jobs`
-          : `Paused (${worker.application?.company || worker.bucketKey}): ${notes || status} — kept 1 tab open & moving on`;
-  await setBatchMessage(labelSummary);
-
-  scheduleParallelDispatch(randomBetween(900, 2200));
+  if (!worker.isManualRun) {
+    const labelSummary =
+      status === 'applied_form'
+        ? `Verified Applied: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
+        : status === 'email_draft_ready'
+          ? `Converted to Recruiter Email Outreach: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
+          : status === 'archived'
+            ? `Removed job (${worker.application?.company || ''}) — moving to next jobs`
+            : `Paused (${worker.application?.company || worker.bucketKey}): ${notes || status} — kept 1 tab open & moving on`;
+    await setBatchMessage(labelSummary);
+    scheduleParallelDispatch(randomBetween(900, 2200));
+  }
 }
 
 function triggerAutofillOnWorkerTab(worker) {
@@ -527,8 +562,16 @@ function triggerAutofillOnWorkerTab(worker) {
 
   // Human-like reading pause (1.9s - 3.2s) before interacting with a newly loaded tab
   worker.triggerTimer = setTimeout(async () => {
-    if (worker.settled) return;
+    worker.triggerTimer = null;
+    if (worker.settled || !worker.tabId) return;
+    const sentTabId = worker.tabId;
     try {
+      const targetTab = await chrome.tabs.get(sentTabId).catch(() => null);
+      if (!targetTab || targetTab.status === 'loading' || !/^https?:\/\//i.test(targetTab.url || '')) {
+        // Tab is still navigating or on transient about:blank — onUpdated will fire once the target career site loads!
+        return;
+      }
+
       const latestState = await getStoredState();
       const profile = latestState.profile;
       if (!profile) {
@@ -539,8 +582,8 @@ function triggerAutofillOnWorkerTab(worker) {
         });
         return;
       }
-      await ensureContentScriptReady(worker.tabId);
-      await chrome.tabs.sendMessage(worker.tabId, {
+      await ensureContentScriptReady(sentTabId);
+      await chrome.tabs.sendMessage(sentTabId, {
         type: 'EXT_AUTOFILL_FORM',
         profile,
         application: worker.application,
@@ -549,13 +592,62 @@ function triggerAutofillOnWorkerTab(worker) {
         manualFillOnly: false,
       });
     } catch (err) {
-      // Restricted page or failed script injection — mark & move on without freezing queue
+      if (worker.settled || !worker.tabId) return;
+      // If worker already transferred to a newly opened company career tab, ignore errors from the old portal tab!
+      if (worker.tabId !== sentTabId) return;
+
+      const errMsg = err instanceof Error ? err.message : String(err);
+      // Cross-site navigation after clicking Apply/Submit closes the previous page's message port — NEVER kill the worker during a redirect!
+      if (
+        /(message port closed|message channel closed|receiving end does not exist|frame with id .* was removed|frame was removed|cannot access contents of url "about:blank"|tab was closed|no tab with id|interrupted|navigation|execution context was destroyed)/i.test(
+          errMsg
+        )
+      ) {
+        try {
+          const liveTab = await chrome.tabs.get(worker.tabId);
+          if (liveTab && liveTab.status === 'complete' && /^https?:\/\//i.test(liveTab.url || '')) {
+            const liveNorm = normalizeUrlForTabMatch(liveTab.url);
+            if (liveNorm && liveNorm !== worker.lastTriggeredUrl && !worker.triggerTimer) {
+              const newHost = extractHostKey(liveTab.url);
+              if (
+                newHost &&
+                worker.currentHost &&
+                newHost !== worker.currentHost &&
+                !newHost.includes('accounts.google.com')
+              ) {
+                worker.currentHost = newHost;
+                worker.phaseCount = 1;
+                worker.sameUrlRetries = 1;
+                refreshWorkerWatchdog(worker);
+              }
+              worker.lastTriggeredUrl = liveNorm;
+              triggerAutofillOnWorkerTab(worker);
+            }
+          }
+        } catch {
+          // Tab closed or replaced; onRemoved / onCreated handles lifecycle
+        }
+        return;
+      }
+
+      // Only fail if tab finished loading on a genuinely restricted page
+      try {
+        const curTab = await chrome.tabs.get(worker.tabId);
+        if (!curTab || curTab.status === 'loading') return;
+        if (
+          /^https?:\/\//i.test(curTab.url || '') &&
+          Date.now() < Number(worker.expectingChildTabUntil || 0)
+        ) {
+          return;
+        }
+      } catch {
+        return;
+      }
+
       if (!worker.settled && worker.phaseCount >= 1) {
         await finishWorkerAndAdvance(worker, {
           status: 'needs_human_click',
-          notes: `Could not access portal tab (${
-            err instanceof Error ? err.message.slice(0, 120) : 'restricted domain'
-          }) — marked & skipped.`,
+          notes: `Could not access portal tab (${errMsg.slice(0, 120)}) — marked & skipped.`,
           closeTab: false,
         });
       }
@@ -596,9 +688,15 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
 
   const worker = {
     bucketKey,
+    isManualRun: false,
     application: job,
     attemptNumber: nextAttemptNum,
     tabId: null,
+    redirectedFromTabId: null,
+    currentHost: extractHostKey(job.jobUrl),
+    redirectWatchdogResets: 0,
+    expectingChildTabUntil: 0,
+    lastClickAt: 0,
     phaseCount: 0,
     sameUrlRetries: 0,
     lastTriggeredUrl: '',
@@ -608,12 +706,12 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
   };
   activeWorkers.set(bucketKey, worker);
 
-  // Hard 95s watchdog so NO portal can ever block the queue (leaves 1 tab open with note)
+  // Hard 115s watchdog so NO portal can ever block the queue (leaves 1 tab open with note)
   worker.watchdogTimer = setTimeout(() => {
     if (!worker.settled) {
       void finishWorkerAndAdvance(worker, {
         status: 'needs_human_click',
-        notes: `Timed out after 95s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+        notes: `Timed out after 115s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
         closeTab: false,
       });
     }
@@ -624,6 +722,7 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
     const existingTab = await findExistingOpenTabForJobUrl(job.jobUrl);
     if (existingTab?.id) {
       worker.tabId = existingTab.id;
+      worker.currentHost = extractHostKey(existingTab.url || job.jobUrl) || worker.currentHost;
       worker.phaseCount = 1;
       worker.sameUrlRetries = 1;
       worker.lastTriggeredUrl = normalizeUrlForTabMatch(existingTab.url || job.jobUrl);
@@ -631,8 +730,14 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
       return;
     }
 
-    const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
-    worker.tabId = tab.id || null;
+    let tab = null;
+    internalTabCreationsInFlight += 1;
+    try {
+      tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
+    } finally {
+      internalTabCreationsInFlight = Math.max(0, internalTabCreationsInFlight - 1);
+    }
+    worker.tabId = tab?.id || null;
     if (!worker.tabId) {
       await finishWorkerAndAdvance(worker, {
         status: 'needs_human_click',
@@ -843,7 +948,7 @@ function isGoogleOauthUrl(rawUrl = '') {
   );
 }
 
-// Track same-tab navigations & Google OAuth popups while capping same-URL retries strictly at 3!
+// Track same-tab navigations, cross-site redirects & Google OAuth popups while capping same-URL retries strictly at 3!
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status !== 'complete') return;
 
@@ -874,11 +979,31 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     return;
   }
 
-  // 2. Normal worker tab navigation
+  // 2. Normal worker tab navigation (including cross-site redirects to company career portals!)
   const worker = findWorkerByTabId(tabId);
   if (!worker || worker.settled) return;
 
-  const normUrl = normalizeUrlForTabMatch(tab?.url || '');
+  const tabUrl = String(tab?.url || '');
+  if (!/^https?:\/\//i.test(tabUrl)) return;
+
+  const newHost = extractHostKey(tabUrl);
+  if (
+    newHost &&
+    worker.currentHost &&
+    newHost !== worker.currentHost &&
+    !newHost.includes('accounts.google.com')
+  ) {
+    worker.currentHost = newHost;
+    worker.phaseCount = 0;
+    worker.sameUrlRetries = 0;
+    worker.lastTriggeredUrl = '';
+    worker.expectingChildTabUntil = 0;
+    refreshWorkerWatchdog(worker);
+  } else if (newHost && !worker.currentHost) {
+    worker.currentHost = newHost;
+  }
+
+  const normUrl = normalizeUrlForTabMatch(tabUrl);
   if (normUrl && normUrl === worker.lastTriggeredUrl) {
     worker.sameUrlRetries = (worker.sameUrlRetries || 0) + 1;
   } else {
@@ -888,7 +1013,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 
   worker.phaseCount += 1;
 
-  if (worker.sameUrlRetries > MAX_JOB_APPLY_ATTEMPTS || worker.phaseCount > 12) {
+  if (worker.sameUrlRetries > MAX_JOB_APPLY_ATTEMPTS || worker.phaseCount > 14) {
     await finishWorkerAndAdvance(worker, {
       status: 'needs_human_click',
       notes: `Tried ${MAX_JOB_APPLY_ATTEMPTS} times on this page without completing — kept this 1 tab open for your action & moved on.`,
@@ -900,12 +1025,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   triggerAutofillOnWorkerTab(worker);
 });
 
-// Track child tabs/popups: keep worker on job tab when a Google OAuth popup opens, or transfer worker when an external ATS tab opens!
+// Track child tabs/popups: keep worker on job tab when a Google OAuth popup opens, or transfer worker when an external company career/ATS tab opens (including rel="noopener" tabs)!
 chrome.tabs.onCreated.addListener(async (newTab) => {
   if (!newTab.id) return;
-  let worker = newTab.openerTabId ? findWorkerByTabId(newTab.openerTabId) : null;
+  if (newTab.id === currentAutoScanTabId || findWorkerByTabId(newTab.id)) return;
 
   const initialUrl = String(newTab.pendingUrl || newTab.url || '');
+  if (/^(chrome(-extension)?|edge|devtools|view-source):\/\//i.test(initialUrl)) return;
+  if (initialUrl && isRolePilotTabUrl(initialUrl)) return;
+
+  let worker = newTab.openerTabId ? findWorkerByTabId(newTab.openerTabId) : null;
+
   if (!worker && isGoogleOauthUrl(initialUrl)) {
     for (const w of activeWorkers.values()) {
       if (!w.settled && Date.now() < Number(w.expectingGoogleSsoUntil || 0)) {
@@ -914,6 +1044,22 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
       }
     }
   }
+
+  // Fallback for <a target="_blank" rel="noopener"> & window.open(..., 'noopener') where Chrome omits openerTabId
+  if (!worker && !newTab.openerTabId && internalTabCreationsInFlight === 0) {
+    const now = Date.now();
+    let bestCandidate = null;
+    for (const w of activeWorkers.values()) {
+      if (w.settled) continue;
+      if (now < Number(w.expectingChildTabUntil || 0)) {
+        if (!bestCandidate || Number(w.lastClickAt || 0) > Number(bestCandidate.lastClickAt || 0)) {
+          bestCandidate = w;
+        }
+      }
+    }
+    worker = bestCandidate;
+  }
+
   if (!worker || worker.settled) return;
 
   let isPopupWindow = false;
@@ -934,9 +1080,42 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
   }
 
   const oldTabId = worker.tabId;
+  worker.redirectedFromTabId = oldTabId;
   worker.tabId = newTab.id;
+  worker.expectingChildTabUntil = 0;
   worker.phaseCount = 0;
-  triggerAutofillOnWorkerTab(worker);
+  worker.sameUrlRetries = 0;
+  worker.lastTriggeredUrl = '';
+  const initHost = extractHostKey(initialUrl);
+  if (initHost) worker.currentHost = initHost;
+  refreshWorkerWatchdog(worker);
+
+  // Only inject immediately if the child tab already loaded an http(s) URL; otherwise let onUpdated trigger once about:blank navigates to the company career URL
+  if (newTab.status === 'complete' && /^https?:\/\//i.test(newTab.url || '')) {
+    worker.phaseCount = 1;
+    worker.sameUrlRetries = 1;
+    worker.lastTriggeredUrl = normalizeUrlForTabMatch(newTab.url);
+    triggerAutofillOnWorkerTab(worker);
+  } else {
+    const transferredTabId = newTab.id;
+    setTimeout(async () => {
+      if (worker.settled || worker.tabId !== transferredTabId || worker.lastTriggeredUrl) return;
+      try {
+        const liveTab = await chrome.tabs.get(transferredTabId);
+        if (liveTab?.status === 'complete' && /^https?:\/\//i.test(liveTab.url || '')) {
+          const h = extractHostKey(liveTab.url);
+          if (h) worker.currentHost = h;
+          worker.phaseCount = 1;
+          worker.sameUrlRetries = 1;
+          worker.lastTriggeredUrl = normalizeUrlForTabMatch(liveTab.url);
+          triggerAutofillOnWorkerTab(worker);
+        }
+      } catch {
+        // tab closed or still loading
+      }
+    }, 4500);
+  }
+
   if (oldTabId && oldTabId !== newTab.id) {
     setTimeout(async () => {
       try {
@@ -944,7 +1123,7 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
       } catch {
         // ignore
       }
-    }, 1600);
+    }, 2200);
   }
 });
 
@@ -1221,7 +1400,12 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
 
       let tab = null;
       try {
-        tab = await chrome.tabs.create({ url: target.url, active: false });
+        internalTabCreationsInFlight += 1;
+        try {
+          tab = await chrome.tabs.create({ url: target.url, active: false });
+        } finally {
+          internalTabCreationsInFlight = Math.max(0, internalTabCreationsInFlight - 1);
+        }
         currentAutoScanTabId = tab.id || null;
         if (!tab.id) continue;
 
@@ -1644,8 +1828,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      if (msg?.type === 'CONTENT_EXPECTING_NAVIGATION_OR_POPUP') {
+        const worker =
+          (msg.applicationId ? findWorkerByAppId(msg.applicationId) : null) ||
+          (sender?.tab?.id ? findWorkerByTabId(sender.tab.id) : null);
+        if (worker && !worker.settled) {
+          worker.expectingChildTabUntil = Date.now() + 20000;
+          worker.lastClickAt = Date.now();
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (msg?.type === 'CONTENT_CHECK_POPUP_TRANSFERRED') {
-        const worker = msg.applicationId ? findWorkerByAppId(msg.applicationId) : null;
+        let worker = msg.applicationId ? findWorkerByAppId(msg.applicationId) : null;
+        if (!worker && sender?.tab?.id) {
+          for (const w of activeWorkers.values()) {
+            if (
+              !w.settled &&
+              w.redirectedFromTabId === sender.tab.id &&
+              w.tabId &&
+              w.tabId !== sender.tab.id
+            ) {
+              worker = w;
+              break;
+            }
+          }
+        }
         const transferred = Boolean(
           worker && sender?.tab?.id && worker.tabId && worker.tabId !== sender.tab.id
         );
@@ -1673,9 +1882,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (msg?.type === 'CONTENT_REPORT_STATUS') {
-        const worker = msg.applicationId ? findWorkerByAppId(msg.applicationId) : null;
+        const worker =
+          (msg.applicationId ? findWorkerByAppId(msg.applicationId) : null) ||
+          (sender?.tab?.id ? findWorkerByTabId(sender.tab.id) : null);
         if (worker) {
-          // Ignore stale reports from an old launcher tab (e.g. LinkedIn) after worker moved to a child ATS popup tab!
+          // Ignore stale reports from an old launcher tab (e.g. LinkedIn/Naukri) after worker moved to a child ATS popup tab!
           if (sender?.tab?.id && worker.tabId && sender.tab.id !== worker.tabId) {
             sendResponse({ ok: true, ignoredStaleTab: true });
             return;
@@ -1729,6 +1940,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return false;
           }
         });
+
+        // Register a lightweight worker for manual active-tab runs so cross-site redirects & child tabs are tracked automatically too!
+        if (!findWorkerByTabId(activeTab.id)) {
+          const manualKey = `manual:${activeTab.id}`;
+          const manualWorker = {
+            bucketKey: manualKey,
+            isManualRun: true,
+            application: matchedApp || {
+              id: '',
+              company: '',
+              roleTitle: activeTab.title || '',
+              jobUrl: activeTab.url || '',
+            },
+            attemptNumber: 1,
+            tabId: activeTab.id,
+            redirectedFromTabId: null,
+            currentHost: extractHostKey(activeTab.url || ''),
+            redirectWatchdogResets: 0,
+            expectingChildTabUntil: 0,
+            lastClickAt: 0,
+            phaseCount: 1,
+            sameUrlRetries: 1,
+            lastTriggeredUrl: normalizeUrlForTabMatch(activeTab.url || ''),
+            settled: false,
+            watchdogTimer: null,
+            triggerTimer: null,
+          };
+          manualWorker.watchdogTimer = setTimeout(() => {
+            if (!manualWorker.settled) {
+              void finishWorkerAndAdvance(manualWorker, {
+                status: 'needs_human_click',
+                notes: 'Manual tab run timed out — left open.',
+                closeTab: false,
+                skipServerUpdate: !manualWorker.application?.id,
+              });
+            }
+          }, PER_JOB_WATCHDOG_MS);
+          activeWorkers.set(manualKey, manualWorker);
+        }
+
         const result = await chrome.tabs.sendMessage(activeTab.id, {
           type: 'EXT_AUTOFILL_FORM',
           profile: synced.profile,

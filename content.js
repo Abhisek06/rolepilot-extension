@@ -1,6 +1,6 @@
-// Companion Content Script v2.0.0
-if (!window.__ROLEPILOT_CONTENT_V200__) {
-  window.__ROLEPILOT_CONTENT_V200__ = true;
+// Companion Content Script v2.1.0
+if (!window.__ROLEPILOT_CONTENT_V210__) {
+  window.__ROLEPILOT_CONTENT_V210__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -1168,10 +1168,74 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     december: '12',
   };
 
-  function normalizeDateOrMonthValue(rawVal, inputType) {
+  function isPastStartDateField(labelOrQuestion = '') {
+    const q = String(labelOrQuestion || '').toLowerCase();
+    if (!q) return false;
+    if (
+      /\b(end\s*date|to\s*date|till|until|leave|left|reliev|earliest\s*joining|available\s*to\s*join|can\s*you\s*join|expected\s*joining)\b/i.test(
+        q
+      )
+    ) {
+      return false;
+    }
+    return /\b(when\s+did\s+you\s+(start|join|begin)|start\s*date|started|joining\s*date|date\s*of\s*joining|worked\s*from|working\s*since|employed\s*since|from\s*date)\b/i.test(
+      q
+    );
+  }
+
+  function valueLooksLikeTodayMonthYear(val = '', resumeText = '') {
+    const s = String(val || '').replace(/\s+/g, ' ').trim();
+    if (!s) return false;
+    if (/^(present|current|now|till\s*date)$/i.test(s)) return true;
+
+    const now = new Date();
+    const curYear = String(now.getFullYear());
+    const curMonthIdx = now.getMonth();
+    const monthShorts = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    const monthFulls = [
+      'january',
+      'february',
+      'march',
+      'april',
+      'may',
+      'june',
+      'july',
+      'august',
+      'september',
+      'october',
+      'november',
+      'december',
+    ];
+    const curShort = monthShorts[curMonthIdx];
+    const curFull = monthFulls[curMonthIdx];
+    const curNum = String(curMonthIdx + 1).padStart(2, '0');
+
+    const lower = s.toLowerCase();
+    const matchesCurrentMonthYear =
+      (lower.includes(curYear) && (lower.includes(curShort) || lower.includes(curFull))) ||
+      new RegExp(`^${curYear}[/-]0?${curMonthIdx + 1}(?:[/-]\\d{1,2})?$`).test(lower) ||
+      new RegExp(`^(?:\\d{1,2}[/-])?0?${curMonthIdx + 1}[/-]${curYear}$`).test(lower);
+
+    if (!matchesCurrentMonthYear) return false;
+
+    const lowerResume = String(resumeText || '').toLowerCase();
+    if (
+      lowerResume &&
+      (new RegExp(`\\b${curShort}[a-z]*[\\s,/-]+${curYear}\\b`, 'i').test(lowerResume) ||
+        new RegExp(`\\b${curYear}[/-]${curNum}\\b`).test(lowerResume))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function normalizeDateOrMonthValue(rawVal, inputType, fieldLabel = '') {
     const s = String(rawVal || '').trim();
     if (!s) return s;
-    if (/^(present|current|now|till date)$/i.test(s)) {
+    if (/^(present|current|now|till\s*date)$/i.test(s)) {
+      if (isPastStartDateField(fieldLabel)) {
+        return '';
+      }
       const now = new Date();
       const yyyy = now.getFullYear();
       const mm = String(now.getMonth() + 1).padStart(2, '0');
@@ -1274,7 +1338,8 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     }
     let strVal = String(value);
     if (input.type === 'date' || input.type === 'month') {
-      strVal = normalizeDateOrMonthValue(strVal, input.type);
+      strVal = normalizeDateOrMonthValue(strVal, input.type, fieldLabel);
+      if (!strVal) return false;
     }
     if (input.isContentEditable) {
       input.focus();
@@ -2252,8 +2317,16 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     return 'generic_pdf_ok';
   }
 
-  function attachResumePdfToFileInputs(profile, root = document) {
+  function attachResumePdfToFileInputs(profile, root = document, options = {}) {
     if (!profile?.resumeBase64) return { attachedCount: 0, requiredNonResumeLabel: '' };
+
+    // On Naukri.com, the user's CV is already stored on their Naukri profile; hidden <input type="file"> nodes on the page/drawer must NEVER be auto-triggered unless Naukri's chatbot explicitly asks to upload a Resume/CV!
+    if (
+      window.location.hostname.toLowerCase().includes('naukri.com') &&
+      !options.allowNaukriChatbotUpload
+    ) {
+      return { attachedCount: 0, requiredNonResumeLabel: '' };
+    }
 
     // On LinkedIn Easy Apply, if a saved Resume card is already selected on the modal step, don't re-upload a duplicate file (prevents LinkedIn's 5-saved-resumes limit error!)
     if (window.location.hostname.toLowerCase().includes('linkedin.com')) {
@@ -3589,7 +3662,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
 
       taggedFieldMap.set(fieldId, { el, kind, label, required, options });
 
-      const alreadyHasValue =
+      let alreadyHasValue =
         el.tagName === 'SELECT'
           ? Boolean(
               el.value &&
@@ -3599,6 +3672,17 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
                 )
             )
           : Boolean(el.value && el.value.trim().length > 0);
+
+      // Override portal pre-filled today's date/month ("Dec 2026" / "2026-12" / "Present") on past Start Date / Joining Date fields!
+      if (alreadyHasValue && isPastStartDateField(`${label} ${desc}`)) {
+        const curRaw =
+          el.tagName === 'SELECT'
+            ? (el.options[el.selectedIndex]?.text || el.value || '').trim()
+            : (el.value || '').trim();
+        if (valueLooksLikeTodayMonthYear(curRaw, profile?.resumeText || '')) {
+          alreadyHasValue = false;
+        }
+      }
 
       if (alreadyHasValue) continue;
 
@@ -4027,6 +4111,12 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
       for (const item of itemsToResolve) {
         const decision = resolvedMap.get(item.fieldId);
         if (!decision?.known || !decision.value) continue;
+        if (
+          isPastStartDateField(item.label) &&
+          valueLooksLikeTodayMonthYear(decision.value, profile?.resumeText || '')
+        ) {
+          continue;
+        }
 
         if (item.kind === 'radio' && item.optionMap) {
           if (selectRadioGroupOption(item.optionMap, decision.value)) {
@@ -4163,12 +4253,661 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     };
   }
 
+  const FULL_MONTH_NAMES = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
+  const SHORT_MONTH_NAMES = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+
+  function parseStructuredMonthYearDate(rawAnswer = '') {
+    const s = String(rawAnswer || '').replace(/\s+/g, ' ').trim();
+    if (!s || /^(present|current|now|till\s*date)$/i.test(s)) return null;
+
+    let year = '';
+    let monthIdx0 = -1;
+    let day = '1';
+
+    const iso = s.match(/^(\d{4})[/-](\d{1,2})(?:[/-](\d{1,2}))?$/);
+    if (iso) {
+      year = iso[1];
+      monthIdx0 = Number(iso[2]) - 1;
+      if (iso[3]) day = String(Number(iso[3]) || 1);
+    }
+
+    if (monthIdx0 < 0 || monthIdx0 > 11) {
+      const named = s.match(
+        /(?:(\d{1,2})[\s,/-]+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[\s,/-]+(\d{4})/i
+      );
+      if (named) {
+        if (named[1]) day = String(Number(named[1]) || 1);
+        const mmStr = MONTH_NAME_MAP[named[2].toLowerCase()];
+        if (mmStr) monthIdx0 = Number(mmStr) - 1;
+        year = named[3];
+      }
+    }
+
+    if (monthIdx0 < 0 || monthIdx0 > 11) {
+      const slash = s.match(/^(\d{1,2})[/-](?:(\d{1,2})[/-])?(\d{4})$/);
+      if (slash) {
+        year = slash[3];
+        if (slash[2]) {
+          if (Number(slash[1]) > 12) {
+            day = String(Number(slash[1]) || 1);
+            monthIdx0 = Number(slash[2]) - 1;
+          } else {
+            monthIdx0 = Number(slash[1]) - 1;
+            day = String(Number(slash[2]) || 1);
+          }
+        } else {
+          monthIdx0 = Number(slash[1]) - 1;
+        }
+      }
+    }
+
+    if (!year) {
+      const yrOnly = s.match(/\b(19\d{2}|20\d{2})\b/);
+      if (yrOnly) {
+        year = yrOnly[1];
+        monthIdx0 = 0;
+      }
+    }
+
+    if (!year || monthIdx0 < 0 || monthIdx0 > 11) return null;
+    return {
+      year,
+      monthIdx0,
+      monthFull: FULL_MONTH_NAMES[monthIdx0],
+      monthShort: SHORT_MONTH_NAMES[monthIdx0],
+      monthNum: String(monthIdx0 + 1).padStart(2, '0'),
+      monthNumUnpadded: String(monthIdx0 + 1),
+      day,
+    };
+  }
+
+  function isDateOrMonthYearQuestion(questionText = '') {
+    const q = String(questionText || '').toLowerCase();
+    return /\b(when\s+did\s+you\s+(start|join|begin|leave|graduate|complete)|start\s*date|joining\s*date|date\s*of\s*joining|worked\s*from|working\s*since|employed\s*since|date\s*of\s*birth|\bdob\b|month\s*(and|&|\/)\s*year)\b/i.test(
+      q
+    );
+  }
+
+  function isActiveChatbotControl(el, drawer, lastBotMsg) {
+    if (!el || !drawer || !drawer.contains(el)) return false;
+    // Controls in the bottom input/widget footer outside the chat scrollback list are always active
+    const msgList = drawer.querySelector('.chatbot_MessageContainer, ul.list, [class*="MessageContainer" i]');
+    if (!msgList || !msgList.contains(el)) return true;
+    if (!lastBotMsg) return true;
+    const activeBotItem = lastBotMsg.closest('.botItem, li, [class*="botItem" i]');
+    if (activeBotItem && activeBotItem.contains(el)) return true;
+    return Boolean(lastBotMsg.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  function collectActiveNaukriRadioOptions(drawer, lastBotMsg) {
+    const entries = [];
+    const seenTexts = new Set();
+
+    const addEntry = (text, radio, labelEl) => {
+      const clean = String(text || '').replace(/\s+/g, ' ').trim();
+      if (!clean || clean.length > 140) return;
+      if (/^(send|save|submit|skip|cancel|close)$/i.test(clean)) return;
+      const key = clean.toLowerCase();
+      if (seenTexts.has(key)) return;
+      seenTexts.add(key);
+      entries.push({ text: clean, radio: radio || null, labelEl: labelEl || null });
+    };
+
+    // 1. Native <input type="radio"> inside active chatbot turn (works even when radio input has opacity: 0!)
+    const nativeRadios = queryAllDeep(drawer, 'input[type="radio"]:not([disabled])').filter((r) =>
+      isActiveChatbotControl(r, drawer, lastBotMsg)
+    );
+    for (const r of nativeRadios) {
+      if (!isControlOrLabelVisible(r)) continue;
+      const lbl =
+        findAssociatedLabelElement(r) ||
+        r.closest('label, .ssrc__radio-btn-container, [class*="radio" i]');
+      const rawTxt = lbl?.textContent || r.getAttribute('aria-label') || r.value || '';
+      addEntry(rawTxt, r, lbl && isElementVisible(lbl) ? lbl : null);
+    }
+
+    // 2. Custom styled Naukri radio labels & single-select chips
+    const customChips = queryAllDeep(
+      drawer,
+      '.ssrc__radio-btn-container label, [class*="ssrc" i] label, [class*="spc__radio" i] label, [class*="radio-btn" i] label, [class*="radioBtn" i] label, [role="radio"], .chips-container [class*="chip" i], .chatbot_Chip, button[class*="chip" i], li[class*="chip" i], .SingleSelectRadioButton label'
+    ).filter((el) => {
+      if (!isElementVisible(el) || !isActiveChatbotControl(el, drawer, lastBotMsg)) return false;
+      if (el.closest('.multicheckboxes-container')) return false;
+      if (el.querySelector('input[type="checkbox"]')) return false;
+      return true;
+    });
+
+    for (const chip of customChips) {
+      let pairedRadio = chip.querySelector?.('input[type="radio"]') || null;
+      if (!pairedRadio && chip.tagName === 'LABEL' && chip.getAttribute('for')) {
+        pairedRadio = document.getElementById(chip.getAttribute('for'));
+      }
+      if (!pairedRadio) {
+        pairedRadio = chip.parentElement?.querySelector?.('input[type="radio"]') || null;
+      }
+      addEntry(chip.innerText || chip.textContent || '', pairedRadio, chip);
+    }
+
+    return entries;
+  }
+
+  function findMatchingNaukriRadioOption(entries, rawTarget, questionText = '', profile = {}) {
+    if (!Array.isArray(entries) || entries.length === 0) return null;
+    const trimmedTarget = String(rawTarget || '').trim();
+    const candidates = expandTargetWithCitySynonyms(trimmedTarget).map((c) => c.toLowerCase().trim());
+
+    // 1. Exact case-insensitive match
+    for (const cand of candidates) {
+      if (!cand) continue;
+      const exact = entries.find((e) => e.text.toLowerCase() === cand);
+      if (exact) return exact;
+    }
+
+    // 2. Yes / No affirmative-negative synonyms
+    const lowerTarget = trimmedTarget.toLowerCase();
+    if (/^(yes|true|i agree|agree|i consent)$/.test(lowerTarget)) {
+      const yesHit = entries.find((e) =>
+        /^(yes|yes\b|i agree|agree|sure|willing|immediate)/i.test(e.text)
+      );
+      if (yesHit) return yesHit;
+    }
+    if (/^(no|false|disagree|decline)$/.test(lowerTarget)) {
+      const noHit = entries.find((e) => /^(no|no\b|not\b|i do not)/i.test(e.text));
+      if (noHit) return noHit;
+    }
+
+    // 3. Non-numeric phrase containment (avoid matching single digit "3" inside "13")
+    if (trimmedTarget && !/^\d+(\.\d+)?(\s*(years?|yrs?|months?|lpa|days?))?$/i.test(trimmedTarget)) {
+      for (const cand of candidates) {
+        if (cand.length < 2) continue;
+        const sub = entries.find((e) => {
+          const et = e.text.toLowerCase();
+          return et.includes(cand) || (et.length >= 3 && cand.includes(et));
+        });
+        if (sub) return sub;
+      }
+    }
+
+    // 4. Smart Numeric & Experience Range Bucket Matcher ("3.5" -> "3 - 5 Years", "5+" -> "5+ Years", "< 1 Year")
+    const numMatch = trimmedTarget.match(/(\d+(?:\.\d+)?)/);
+    let numVal = numMatch ? Number(numMatch[1]) : NaN;
+    if (
+      !Number.isFinite(numVal) &&
+      /\b(total\s+experience|overall\s+experience|years\s+of\s+experience)\b/i.test(questionText) &&
+      !/\b(in|with)\s+[a-z0-9+#.]{2,}/i.test(questionText) &&
+      Number.isFinite(Number(profile?.yearsOfExperience))
+    ) {
+      numVal = Number(profile.yearsOfExperience);
+    }
+
+    if (Number.isFinite(numVal)) {
+      // 4a. Exact numeric value option (e.g. "3", "3 Years", "3 Yrs")
+      const exactNum = entries.find((e) => {
+        const m = e.text.trim().match(/^(\d+(?:\.\d+)?)\s*(years?|yrs?|months?|days?|lpa)?$/i);
+        return m && Math.abs(Number(m[1]) - numVal) < 0.05;
+      });
+      if (exactNum) return exactNum;
+
+      // 4b. Closed range "A - B", "A to B"
+      for (const e of entries) {
+        const range = e.text.match(/(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)/i);
+        if (range) {
+          const lo = Number(range[1]);
+          const hi = Number(range[2]);
+          if (numVal >= lo && numVal <= hi) return e;
+        }
+      }
+
+      // 4c. Lower-bounded "A+", "More than A", "Above A", "> A", ">= A"
+      const plusMatches = [];
+      for (const e of entries) {
+        const plus =
+          e.text.match(/(\d+(?:\.\d+)?)\s*\+/i) ||
+          e.text.match(/\b(?:more\s+than|above|greater\s+than|over|at\s+least|minimum)\s+(\d+(?:\.\d+)?)/i) ||
+          e.text.match(/>=?\s*(\d+(?:\.\d+)?)/);
+        if (plus) {
+          const thresh = Number(plus[1]);
+          if (numVal >= thresh) plusMatches.push({ entry: e, thresh });
+        }
+      }
+      if (plusMatches.length > 0) {
+        plusMatches.sort((a, b) => b.thresh - a.thresh);
+        return plusMatches[0].entry;
+      }
+
+      // 4d. Upper-bounded "Less than A", "Below A", "< A", "Up to A", "Fresher"
+      for (const e of entries) {
+        if (numVal < 1 && /\bfresher\b/i.test(e.text)) return e;
+        const under =
+          e.text.match(/\b(?:less\s+than|below|under|up\s*to)\s+(\d+(?:\.\d+)?)/i) ||
+          e.text.match(/<=?\s*(\d+(?:\.\d+)?)/);
+        if (under && numVal <= Number(under[1])) return e;
+      }
+
+      // 4e. Nearest discrete integer option (e.g. 3.5 -> "3 Years" or "4 Years")
+      let bestDist = Infinity;
+      let bestDiscrete = null;
+      for (const e of entries) {
+        const m = e.text.trim().match(/^(\d+(?:\.\d+)?)\s*(years?|yrs?)?$/i);
+        if (m) {
+          const dist = Math.abs(Number(m[1]) - numVal);
+          if (dist <= 1.0 && dist < bestDist) {
+            bestDist = dist;
+            bestDiscrete = e;
+          }
+        }
+      }
+      if (bestDiscrete) return bestDiscrete;
+    }
+
+    return null;
+  }
+
+  function clickNaukriRadioEntry(entry) {
+    if (!entry) return false;
+    if (entry.labelEl && isElementVisible(entry.labelEl)) {
+      dispatchHumanClick(entry.labelEl);
+    }
+    if (entry.radio) {
+      if (!entry.radio.checked) {
+        dispatchHumanClick(entry.radio);
+      }
+      if (!entry.radio.checked) {
+        entry.radio.checked = true;
+      }
+      entry.radio.dispatchEvent(new Event('input', { bubbles: true }));
+      entry.radio.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return true;
+  }
+
+  async function tryFillNaukriDateOrDropdownWidget(
+    drawer,
+    lastBotMsg,
+    rawQuestion,
+    profile,
+    application
+  ) {
+    // 1. Check active <select>, combobox, or listbox dropdowns (e.g. Month + Year selects OR Years + Months experience selects)
+    const activeSelects = queryAllDeep(
+      drawer,
+      'select:not([disabled]), [role="combobox"]:not([aria-disabled="true"]), button[aria-haspopup="listbox"]:not([disabled]), [role="button"][aria-haspopup="listbox"]:not([aria-disabled="true"])'
+    ).filter((el) => isActiveChatbotControl(el, drawer, lastBotMsg) && isControlOrLabelVisible(el));
+
+    if (activeSelects.length > 0) {
+      const fieldsPayload = [];
+      const controlRefs = [];
+      for (let idx = 0; idx < activeSelects.length; idx += 1) {
+        const ctrl = activeSelects[idx];
+        const subLbl = getCleanFieldLabel(ctrl) || ctrl.getAttribute('placeholder') || `Part ${idx + 1}`;
+        let opts = [];
+        let kind = 'select';
+        if (ctrl.tagName === 'SELECT') {
+          opts = Array.from(ctrl.options || [])
+            .map((o) => o.text.trim())
+            .filter((t) => t && !/^(select|choose|--|month|year|dd|mm|yyyy|none)$/i.test(t));
+        } else if (ctrl.getAttribute('role') === 'combobox') {
+          kind = 'combobox';
+          opts = await readComboboxOptionsPreview(ctrl);
+        } else {
+          kind = 'listbox_button';
+          opts = await readListboxButtonOptions(ctrl);
+        }
+        const fieldId = `nk_sel_${idx}`;
+        fieldsPayload.push({
+          fieldId,
+          label: `${rawQuestion} (${subLbl})`,
+          type: kind,
+          required: true,
+          options: opts,
+        });
+        controlRefs.push({ fieldId, ctrl, kind, label: `${rawQuestion} (${subLbl})` });
+      }
+
+      const aiResp = await resolveFieldsWithGeminiRetry({
+        type: 'CONTENT_RESOLVE_FIELDS',
+        company: application?.company || 'Naukri Employer',
+        roleTitle: application?.roleTitle || '',
+        sourcePortal: 'Naukri',
+        fields: fieldsPayload,
+      });
+      if (!aiResp.ok) return { handled: true, filled: false, aiFailed: true };
+
+      const map = new Map((aiResp.resolved || []).map((r) => [r.fieldId, r]));
+      let filledParts = 0;
+      for (const ref of controlRefs) {
+        const dec = map.get(ref.fieldId);
+        if (!dec?.known || !dec.value) continue;
+        // Reject untouched current month/year hallucination on past start-date questions
+        if (
+          isPastStartDateField(rawQuestion) &&
+          valueLooksLikeTodayMonthYear(dec.value, profile?.resumeText || '')
+        ) {
+          continue;
+        }
+        let ok = false;
+        if (ref.kind === 'combobox') {
+          ok = await selectCustomComboboxOption(ref.ctrl, dec.value, ref.label);
+        } else if (ref.kind === 'listbox_button') {
+          ok = await selectListboxButtonOption(ref.ctrl, dec.value, ref.label);
+        } else {
+          ok = setReactSafeValue(ref.ctrl, dec.value, ref.label);
+        }
+        if (ok) {
+          filledParts += 1;
+          await sleep(180);
+        }
+      }
+      return { handled: true, filled: filledParts > 0 };
+    }
+
+    // 2. Check custom Naukri Date / Month-Year Picker (calendar, readonly date input, or Month/Year list widgets that default to "Dec 2026"!)
+    const dateWidgetNodes = queryAllDeep(
+      drawer,
+      'input[type="date"], input[type="month"], input[readonly], [class*="datepicker" i], [class*="date-picker" i], [class*="calendar" i], [class*="dob" i], [class*="month-picker" i], [class*="year-picker" i]'
+    ).filter((el) => isActiveChatbotControl(el, drawer, lastBotMsg) && isElementVisible(el));
+
+    if (!isDateOrMonthYearQuestion(rawQuestion) && dateWidgetNodes.length === 0) {
+      return { handled: false, filled: false };
+    }
+
+    // If there is just a normal editable text box (not readonly) and no custom datepicker container, let the text handler or structured date handler process it cleanly
+    const plainEditableText = queryAllDeep(
+      drawer,
+      'input[type="text"]:not([readonly]):not([disabled]), textarea:not([readonly]):not([disabled]), [contenteditable="true"].textArea'
+    ).filter((el) => isActiveChatbotControl(el, drawer, lastBotMsg) && isElementVisible(el));
+
+    if (dateWidgetNodes.length === 0 && plainEditableText.length > 0 && !isDateOrMonthYearQuestion(rawQuestion)) {
+      return { handled: false, filled: false };
+    }
+
+    let rawDateAns = lookupSavedAnswer(rawQuestion, profile?.customAnswers);
+    let aiOk = true;
+    if (!rawDateAns) {
+      const aiDateResp = await resolveFieldsWithGeminiRetry({
+        type: 'CONTENT_RESOLVE_FIELDS',
+        company: application?.company || 'Naukri Employer',
+        roleTitle: application?.roleTitle || '',
+        sourcePortal: 'Naukri',
+        fields: [
+          {
+            fieldId: 'nk_date_q',
+            label: `${rawQuestion} (Format as "Month YYYY", e.g. "July 2023" — read exact start/joining month & year from Resume; NEVER return "Present" or current month/year!)`,
+            type: 'text',
+            required: true,
+            options: [],
+          },
+        ],
+      });
+      aiOk = aiDateResp.ok;
+      const hit = aiDateResp.resolved?.[0];
+      if (hit?.known && hit.value) {
+        rawDateAns = hit.value;
+      }
+    }
+
+    if (!rawDateAns) {
+      return { handled: true, filled: false, aiFailed: !aiOk, missingQuestion: rawQuestion };
+    }
+
+    if (
+      isPastStartDateField(rawQuestion) &&
+      valueLooksLikeTodayMonthYear(rawDateAns, profile?.resumeText || '')
+    ) {
+      return { handled: true, filled: false, missingQuestion: rawQuestion };
+    }
+
+    const parsedDate = parseStructuredMonthYearDate(rawDateAns);
+
+    // 2a. Native input[type="date"] or input[type="month"]
+    const nativeDateInp = dateWidgetNodes.find(
+      (n) => n.tagName === 'INPUT' && (n.type === 'date' || n.type === 'month')
+    );
+    if (nativeDateInp && parsedDate) {
+      const formatted =
+        nativeDateInp.type === 'month'
+          ? `${parsedDate.year}-${parsedDate.monthNum}`
+          : `${parsedDate.year}-${parsedDate.monthNum}-${String(parsedDate.day).padStart(2, '0')}`;
+      if (setReactSafeValue(nativeDateInp, formatted, rawQuestion)) {
+        return { handled: true, filled: true };
+      }
+    }
+
+    // 2b. Custom Month + Year dropdowns / scrollable lists / calendar popup inside Naukri drawer
+    if (parsedDate) {
+      // Open readonly input or date trigger if closed
+      const readonlyTrigger = dateWidgetNodes.find(
+        (n) => n.tagName === 'INPUT' && n.readOnly
+      );
+      if (readonlyTrigger) {
+        dispatchHumanClick(readonlyTrigger);
+        await sleep(320);
+      }
+
+      let clickedYear = false;
+      let clickedMonth = false;
+
+      const findVisibleClickableByText = (scope, regex) =>
+        queryAllDeep(scope, 'li, button, span, div, a, option').find((node) => {
+          if (!isElementVisible(node) || !isActiveChatbotControl(node, drawer, lastBotMsg)) {
+            return false;
+          }
+          if (node.children && node.children.length > 2) return false;
+          const t = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+          return regex.test(t);
+        });
+
+      // If a separate Year dropdown trigger (currently showing e.g. "2026" or "Year") exists, click to open it
+      const curYearStr = String(new Date().getFullYear());
+      let yearOption = findVisibleClickableByText(drawer, new RegExp(`^${parsedDate.year}$`));
+      if (!yearOption) {
+        const yearTrigger = findVisibleClickableByText(
+          drawer,
+          new RegExp(`^(year|select\\s*year|${curYearStr})$`, 'i')
+        );
+        if (yearTrigger) {
+          dispatchHumanClick(yearTrigger);
+          await sleep(280);
+          yearOption = findVisibleClickableByText(drawer, new RegExp(`^${parsedDate.year}$`));
+        }
+      }
+
+      // If calendar header has a year-stepper ("«" / prev year button with header showing "2026"), step back to target year
+      if (!yearOption) {
+        const yrDiff = Number(curYearStr) - Number(parsedDate.year);
+        if (yrDiff > 0 && yrDiff <= 15) {
+          const prevYearBtn = queryAllDeep(
+            drawer,
+            'button[aria-label*="previous year" i], [class*="prev-year" i], [class*="prevYear" i]'
+          ).find((b) => isElementVisible(b));
+          if (prevYearBtn) {
+            for (let k = 0; k < yrDiff; k += 1) {
+              dispatchHumanClick(prevYearBtn);
+              await sleep(90);
+            }
+            clickedYear = true;
+          }
+        }
+      }
+
+      if (yearOption) {
+        dispatchHumanClick(yearOption);
+        clickedYear = true;
+        await sleep(260);
+      }
+
+      // Now select Month ("July" / "Jul" / "07")
+      const monthRegex = new RegExp(
+        `^(${parsedDate.monthFull}|${parsedDate.monthShort}|${parsedDate.monthNum})$`,
+        'i'
+      );
+      let monthOption = findVisibleClickableByText(drawer, monthRegex);
+      if (!monthOption) {
+        const curMonthShort = SHORT_MONTH_NAMES[new Date().getMonth()];
+        const curMonthFull = FULL_MONTH_NAMES[new Date().getMonth()];
+        const monthTrigger = findVisibleClickableByText(
+          drawer,
+          new RegExp(`^(month|select\\s*month|${curMonthShort}|${curMonthFull})$`, 'i')
+        );
+        if (monthTrigger) {
+          dispatchHumanClick(monthTrigger);
+          await sleep(280);
+          monthOption = findVisibleClickableByText(drawer, monthRegex);
+        }
+      }
+
+      if (monthOption) {
+        dispatchHumanClick(monthOption);
+        clickedMonth = true;
+        await sleep(240);
+      }
+
+      // Optional Day tile if a full day-of-month grid (1..28) is visible
+      if (clickedYear || clickedMonth) {
+        const hasDayGrid = Boolean(findVisibleClickableByText(drawer, /^15$/));
+        if (hasDayGrid) {
+          const dayNode = findVisibleClickableByText(
+            drawer,
+            new RegExp(`^0?${Number(parsedDate.day) || 1}$`)
+          );
+          if (dayNode) {
+            dispatchHumanClick(dayNode);
+            await sleep(180);
+          }
+        }
+        return { handled: true, filled: true };
+      }
+    }
+
+    // 2c. Fallback if there IS a genuinely visible editable text box for the date question
+    if (plainEditableText.length > 0) {
+      const formattedText = parsedDate
+        ? `${parsedDate.monthFull} ${parsedDate.year}`
+        : rawDateAns;
+      if (setNaukriChatTextInput(plainEditableText[0], formattedText)) {
+        return { handled: true, filled: true };
+      }
+    }
+
+    return { handled: true, filled: false };
+  }
+
+  function setNaukriChatTextInput(chatInput, value) {
+    if (!chatInput || !isElementVisible(chatInput)) return false;
+    const strVal = String(value || '').trim();
+    if (!strVal) return false;
+    chatInput.focus?.();
+    if (chatInput.isContentEditable) {
+      chatInput.textContent = '';
+      try {
+        document.execCommand('selectAll', false, null);
+        document.execCommand('insertText', false, strVal);
+      } catch {
+        // fallback below
+      }
+      if ((chatInput.textContent || '').trim() !== strVal) {
+        chatInput.textContent = strVal;
+      }
+      chatInput.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: strVal })
+      );
+      chatInput.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      chatInput.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      chatInput.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+    return setReactSafeValue(chatInput, strVal);
+  }
+
+  async function waitForNaukriChatbotTurn(prevBotCount = 0, prevLastQuestion = '', maxWaitMs = 5800) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      if (detectPositiveSubmissionConfirmation()) return;
+      const drawer = queryOneDeep(
+        document,
+        '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"], .chatbot_MessageContainer'
+      );
+      if (!drawer || !isElementVisible(drawer)) {
+        if (Date.now() - start >= 1200) return;
+        await sleep(300);
+        continue;
+      }
+      const typing = queryOneDeep(
+        drawer,
+        '.typing, [class*="typing" i], [class*="loader" i], .bot-typing'
+      );
+      if (typing && isElementVisible(typing)) {
+        await sleep(320);
+        continue;
+      }
+      const botMsgs = queryAllDeep(drawer, '.botItem .botMsg, .botMsg, [class*="botMsg"]');
+      const lastText = (botMsgs[botMsgs.length - 1]?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (
+        botMsgs.length > 0 &&
+        lastText &&
+        (prevBotCount === 0 || botMsgs.length > prevBotCount || lastText !== prevLastQuestion)
+      ) {
+        // Give 380ms for bottom radio/date/input widgets to finish mounting after bot text renders
+        await sleep(380);
+        return;
+      }
+      await sleep(320);
+    }
+  }
+
   async function handleNaukriChatbotFlow(profile, application) {
     let answeredCount = 0;
-    for (let step = 0; step < 8; step += 1) {
-      if (detectPositiveSubmissionConfirmation()) {
-        return { done: true, status: 'applied_form', notes: 'Applied & verified on Naukri.' };
+    let lastBotCount = 0;
+    let lastQuestionText = '';
+    let sameQuestionRepeats = 0;
+
+    for (let step = 0; step < 14; step += 1) {
+      await waitForNaukriChatbotTurn(lastBotCount, lastQuestionText, step === 0 ? 5200 : 5800);
+
+      if (await checkPopupTabTransferred(application)) {
+        return {
+          done: true,
+          status: 'awaiting_popup_tab',
+          notes: 'Redirected from Naukri to external company career tab.',
+        };
       }
+      if (!window.location.hostname.toLowerCase().includes('naukri.com')) {
+        return { done: true, status: 'redirected_same_tab' };
+      }
+      if (detectPositiveSubmissionConfirmation()) {
+        return {
+          done: true,
+          status: 'applied_form',
+          notes: `Applied & verified on Naukri (${answeredCount} chatbot answer(s)).`,
+        };
+      }
+
       const drawer = queryOneDeep(
         document,
         '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"], .chatbot_MessageContainer'
@@ -4177,113 +4916,353 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
         break;
       }
 
-      const botMsgs = queryAllDeep(
-        drawer,
-        '.botItem .botMsg, .botMsg, [class*="botMsg"]'
-      );
-      const rawQuestion = (botMsgs[botMsgs.length - 1]?.textContent || '')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const botMsgs = queryAllDeep(drawer, '.botItem .botMsg, .botMsg, [class*="botMsg"]');
+      const lastBotMsg = botMsgs[botMsgs.length - 1] || null;
+      const rawQuestion = (lastBotMsg?.textContent || '').replace(/\s+/g, ' ').trim();
       if (!rawQuestion) break;
 
-      const radioLabels = Array.from(
-        drawer.querySelectorAll(
-          '.ssrc__radio-btn-container label, .multicheckboxes-container label, [class*="chip"]'
+      // Check if final bot message itself confirms application or offers external company redirect
+      if (
+        /\b(thank\s+you\s+for\s+(your\s+)?(responses?|applying)|successfully\s+applied|application\s+(has\s+been\s+)?(submitted|sent)|your\s+profile\s+has\s+been\s+(sent|shared))\b/i.test(
+          rawQuestion
         )
-      ).filter((el) => isElementVisible(el));
-      const options = radioLabels
-        .map((l) => (l.textContent || '').replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-
-      const chatInput =
-        drawer.querySelector('[contenteditable="true"].textArea, [contenteditable="true"]') ||
-        drawer.querySelector('input[type="text"], input[type="number"], textarea');
-
-      let resolvedValue = lookupSavedAnswer(rawQuestion, profile.customAnswers);
-      if (!resolvedValue && isConsentOrAgreementQuestion(rawQuestion)) {
-        resolvedValue = pickAffirmativeOption(options) || 'Yes';
-      }
-      if (!resolvedValue && chatInput) {
-        resolvedValue = deterministicExactValue(chatInput, rawQuestion.toLowerCase(), profile);
-      }
-
-      let aiOk = true;
-      if (!resolvedValue) {
-        const aiResp = await resolveFieldsWithGeminiRetry({
-          type: 'CONTENT_RESOLVE_FIELDS',
-          company: application?.company || 'Naukri Employer',
-          roleTitle: application?.roleTitle || '',
-          sourcePortal: 'Naukri',
-          fields: [
-            {
-              fieldId: 'naukri_chat_q',
-              label: rawQuestion,
-              type: options.length > 0 ? 'radio' : 'text',
-              required: true,
-              options,
-            },
-          ],
+      ) {
+        const extRedirectLink = queryAllDeep(drawer, 'a[href], button').find((b) => {
+          if (!isElementVisible(b)) return false;
+          const bt = extractCleanButtonTexts(b).join(' ');
+          return /\b(company\s+site|company\s+website|continue\s+to\s+apply|complete\s+application)\b/i.test(
+            bt
+          );
         });
-        aiOk = aiResp.ok;
-        const hit = aiResp.resolved?.[0];
-        if (hit?.known && hit.value) {
-          resolvedValue = hit.value;
-        }
-      }
-
-      if (!resolvedValue) {
-        if (!aiOk) {
+        if (extRedirectLink) {
+          await notifyBackgroundExpectingNavigation(application);
+          dispatchHumanClick(extRedirectLink);
+          await sleep(1400);
           return {
             done: true,
-            status: 'needs_human_click',
-            notes: 'Gemini field resolver timed out on Naukri chatbot — left tab open.',
+            status: (await checkPopupTabTransferred(application))
+              ? 'awaiting_popup_tab'
+              : 'navigating_to_form',
+            notes: 'Following Naukri chatbot redirect to company career site.',
           };
         }
-        const missing = [
-          {
-            question: rawQuestion,
-            fieldType: options.length > 0 ? 'select' : 'text',
-            options,
-          },
-        ];
-        renderMissingDetailsOverlay(application, missing);
         return {
           done: true,
-          status: 'needs_human_click',
-          notes: `Missing Naukri chatbot detail: "${rawQuestion.slice(0, 120)}"`,
-          missingQuestions: missing,
+          status: 'applied_form',
+          notes: `Applied & verified on Naukri (${answeredCount} chatbot answer(s)).`,
         };
       }
 
-      if (options.length > 0) {
-        const matchingChip =
-          radioLabels.find(
-            (l) =>
-              (l.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() ===
-              resolvedValue.toLowerCase()
-          ) ||
-          radioLabels.find((l) =>
-            (l.textContent || '').toLowerCase().includes(resolvedValue.toLowerCase())
-          );
-        if (matchingChip) {
-          dispatchHumanClick(matchingChip);
-          answeredCount += 1;
+      if (rawQuestion === lastQuestionText && botMsgs.length === lastBotCount) {
+        sameQuestionRepeats += 1;
+        if (sameQuestionRepeats >= 2) {
+          return {
+            done: true,
+            status: 'needs_human_click',
+            notes: `Naukri chatbot question did not advance ("${rawQuestion.slice(0, 100)}") — left tab open.`,
+          };
         }
-      } else if (chatInput) {
-        setReactSafeValue(chatInput, resolvedValue);
+      } else {
+        sameQuestionRepeats = 0;
+      }
+      lastBotCount = botMsgs.length;
+      lastQuestionText = rawQuestion;
+
+      let stepAnswered = false;
+
+      // ----------------------------------------------------------------------
+      // Priority 1: Active Radio Buttons & Single-Select Experience/Option Chips
+      // ----------------------------------------------------------------------
+      const radioEntries = collectActiveNaukriRadioOptions(drawer, lastBotMsg);
+      if (radioEntries.length > 0) {
+        const options = radioEntries.map((e) => e.text);
+        let pickedEntry = null;
+
+        const savedVal = lookupSavedAnswer(rawQuestion, profile.customAnswers);
+        if (savedVal) {
+          pickedEntry = findMatchingNaukriRadioOption(radioEntries, savedVal, rawQuestion, profile);
+        }
+        if (!pickedEntry && isConsentOrAgreementQuestion(rawQuestion)) {
+          const affirm = pickAffirmativeOption(options) || 'Yes';
+          pickedEntry = findMatchingNaukriRadioOption(radioEntries, affirm, rawQuestion, profile);
+        }
+
+        let aiOk = true;
+        if (!pickedEntry) {
+          const aiResp = await resolveFieldsWithGeminiRetry({
+            type: 'CONTENT_RESOLVE_FIELDS',
+            company: application?.company || 'Naukri Employer',
+            roleTitle: application?.roleTitle || '',
+            sourcePortal: 'Naukri',
+            fields: [
+              {
+                fieldId: 'naukri_radio_q',
+                label: rawQuestion,
+                type: 'radio',
+                required: true,
+                options,
+              },
+            ],
+          });
+          aiOk = aiResp.ok;
+          const hit = aiResp.resolved?.[0];
+          if (hit?.known && hit.value) {
+            pickedEntry = findMatchingNaukriRadioOption(
+              radioEntries,
+              hit.value,
+              rawQuestion,
+              profile
+            );
+          }
+        }
+
+        if (!pickedEntry) {
+          if (!aiOk) {
+            return {
+              done: true,
+              status: 'needs_human_click',
+              notes: 'Gemini field resolver timed out on Naukri chatbot — left tab open.',
+            };
+          }
+          const missing = [{ question: rawQuestion, fieldType: 'select', options }];
+          renderMissingDetailsOverlay(application, missing);
+          return {
+            done: true,
+            status: 'needs_human_click',
+            notes: `Missing Naukri chatbot choice: "${rawQuestion.slice(0, 110)}"`,
+            missingQuestions: missing,
+          };
+        }
+
+        clickNaukriRadioEntry(pickedEntry);
+        stepAnswered = true;
         answeredCount += 1;
       }
 
-      await sleep(350);
-      const sendBtn = drawer.querySelector(
-        '.sendMsg, button[class*="send" i], .send-button, button[type="submit"]'
-      );
-      if (sendBtn && !sendBtn.disabled) {
+      // ----------------------------------------------------------------------
+      // Priority 2: Multi-Select Checkboxes inside Naukri Chatbot
+      // ----------------------------------------------------------------------
+      if (!stepAnswered) {
+        const activeCheckboxes = queryAllDeep(
+          drawer,
+          '.multicheckboxes-container input[type="checkbox"]:not([disabled]), input[type="checkbox"]:not([disabled])'
+        ).filter(
+          (cb) => isActiveChatbotControl(cb, drawer, lastBotMsg) && isControlOrLabelVisible(cb)
+        );
+
+        if (activeCheckboxes.length > 0) {
+          const cbItems = activeCheckboxes
+            .map((cb, idx) => {
+              const lbl =
+                findAssociatedLabelElement(cb) ||
+                cb.closest('label, [class*="checkbox" i]');
+              const txt = (lbl?.textContent || cb.value || '').replace(/\s+/g, ' ').trim();
+              return { fieldId: `nk_cb_${idx}`, cb, lbl, text: txt };
+            })
+            .filter((x) => x.text);
+
+          if (cbItems.length > 0) {
+            const aiCbResp = await resolveFieldsWithGeminiRetry({
+              type: 'CONTENT_RESOLVE_FIELDS',
+              company: application?.company || 'Naukri Employer',
+              roleTitle: application?.roleTitle || '',
+              sourcePortal: 'Naukri',
+              fields: cbItems.map((it) => ({
+                fieldId: it.fieldId,
+                label: `${rawQuestion} — Option: ${it.text}`,
+                type: 'checkbox',
+                required: false,
+                options: ['true', 'false'],
+              })),
+            });
+            const resolvedMap = new Map((aiCbResp.resolved || []).map((r) => [r.fieldId, r]));
+            let checkedAny = false;
+            for (const it of cbItems) {
+              const dec = resolvedMap.get(it.fieldId);
+              if (dec?.known && /^(true|yes|checked|1)/i.test(String(dec.value).trim())) {
+                setCheckboxControlState(it.cb, true);
+                checkedAny = true;
+              }
+            }
+            if (!checkedAny && cbItems.length > 0) {
+              const noneOpt = cbItems.find((it) => /\b(none|not applicable|n\/a)\b/i.test(it.text));
+              if (noneOpt) {
+                setCheckboxControlState(noneOpt.cb, true);
+                checkedAny = true;
+              }
+            }
+            if (checkedAny) {
+              stepAnswered = true;
+              answeredCount += 1;
+            }
+          }
+        }
+      }
+
+      // ----------------------------------------------------------------------
+      // Priority 3: Date / Month-Year Start-Date Picker & Dropdown Selects
+      // ----------------------------------------------------------------------
+      if (!stepAnswered) {
+        const dateOrSelRes = await tryFillNaukriDateOrDropdownWidget(
+          drawer,
+          lastBotMsg,
+          rawQuestion,
+          profile,
+          application
+        );
+        if (dateOrSelRes.handled) {
+          if (dateOrSelRes.filled) {
+            stepAnswered = true;
+            answeredCount += 1;
+          } else {
+            if (dateOrSelRes.missingQuestion) {
+              const missing = [
+                { question: dateOrSelRes.missingQuestion, fieldType: 'text', options: [] },
+              ];
+              renderMissingDetailsOverlay(application, missing);
+              return {
+                done: true,
+                status: 'needs_human_click',
+                notes: `Missing Naukri date detail: "${rawQuestion.slice(0, 110)}"`,
+                missingQuestions: missing,
+              };
+            }
+            return {
+              done: true,
+              status: 'needs_human_click',
+              notes: `Paused on Naukri date/dropdown widget ("${rawQuestion.slice(0, 100)}") — left tab open rather than submitting default date.`,
+            };
+          }
+        }
+      }
+
+      // ----------------------------------------------------------------------
+      // Priority 4: Explicit Resume Upload Prompt (ONLY when bot explicitly asks to upload Resume/CV!)
+      // ----------------------------------------------------------------------
+      if (!stepAnswered) {
+        const hasActiveFileInp = queryAllDeep(drawer, 'input[type="file"]:not([disabled])').some(
+          (inp) => isActiveChatbotControl(inp, drawer, lastBotMsg)
+        );
+        if (hasActiveFileInp && /\b(upload|attach|share|submit)\b.*\b(resume|cv)\b/i.test(rawQuestion)) {
+          const up = attachResumePdfToFileInputs(profile, drawer, {
+            allowNaukriChatbotUpload: true,
+          });
+          if (up.attachedCount > 0) {
+            stepAnswered = true;
+            answeredCount += 1;
+          }
+        }
+      }
+
+      // ----------------------------------------------------------------------
+      // Priority 5: Genuinely Visible & Editable Text / Number / Contenteditable Chat Input
+      // ----------------------------------------------------------------------
+      if (!stepAnswered) {
+        const visibleChatInputs = queryAllDeep(
+          drawer,
+          '[contenteditable="true"].textArea, [contenteditable="true"], input[type="text"]:not([readonly]):not([disabled]), input[type="number"]:not([readonly]):not([disabled]), textarea:not([readonly]):not([disabled])'
+        ).filter((el) => isElementVisible(el) && isActiveChatbotControl(el, drawer, lastBotMsg));
+
+        const chatInput = visibleChatInputs[0] || null;
+        if (chatInput) {
+          let resolvedValue = lookupSavedAnswer(rawQuestion, profile.customAnswers);
+
+          // Only use fast deterministic shortcut for unambiguous contact/CTC/notice prompts — always send experience/date/skill/open prompts to Gemini!
+          if (
+            !resolvedValue &&
+            /\b(current\s*ctc|expected\s*ctc|notice\s*period|email\s*id|mobile\s*number|phone\s*number)\b/i.test(
+              rawQuestion
+            )
+          ) {
+            resolvedValue = deterministicExactValue(chatInput, rawQuestion.toLowerCase(), profile);
+          }
+
+          let aiOk = true;
+          if (!resolvedValue) {
+            const aiResp = await resolveFieldsWithGeminiRetry({
+              type: 'CONTENT_RESOLVE_FIELDS',
+              company: application?.company || 'Naukri Employer',
+              roleTitle: application?.roleTitle || '',
+              sourcePortal: 'Naukri',
+              fields: [
+                {
+                  fieldId: 'naukri_chat_q',
+                  label: rawQuestion,
+                  type: chatInput.type === 'number' ? 'number' : 'text',
+                  required: true,
+                  options: [],
+                },
+              ],
+            });
+            aiOk = aiResp.ok;
+            const hit = aiResp.resolved?.[0];
+            if (hit?.known && hit.value) {
+              resolvedValue = hit.value;
+            }
+          }
+
+          if (
+            resolvedValue &&
+            isPastStartDateField(rawQuestion) &&
+            valueLooksLikeTodayMonthYear(resolvedValue, profile?.resumeText || '')
+          ) {
+            resolvedValue = '';
+          }
+
+          if (!resolvedValue) {
+            if (!aiOk) {
+              return {
+                done: true,
+                status: 'needs_human_click',
+                notes: 'Gemini field resolver timed out on Naukri chatbot — left tab open.',
+              };
+            }
+            const missing = [{ question: rawQuestion, fieldType: 'text', options: [] }];
+            renderMissingDetailsOverlay(application, missing);
+            return {
+              done: true,
+              status: 'needs_human_click',
+              notes: `Missing Naukri chatbot detail: "${rawQuestion.slice(0, 120)}"`,
+              missingQuestions: missing,
+            };
+          }
+
+          if (setNaukriChatTextInput(chatInput, resolvedValue)) {
+            stepAnswered = true;
+            answeredCount += 1;
+          }
+        }
+      }
+
+      // NEVER click Send/Save if we couldn't answer the current chatbot widget (prevents submitting default "Dec 2026" or looping!)
+      if (!stepAnswered) {
+        return {
+          done: true,
+          status: 'needs_human_click',
+          notes: `Naukri chatbot requires custom interaction ("${rawQuestion.slice(0, 110)}") — left tab open.`,
+        };
+      }
+
+      await sleep(380);
+      const sendBtn = queryAllDeep(
+        drawer,
+        '.sendMsg, .chatbot_SendButton, button[class*="send" i], .send-button, button[class*="save" i], button[type="submit"]'
+      ).find((b) => isElementVisible(b) && !isButtonDisabled(b));
+
+      if (sendBtn) {
+        await notifyBackgroundExpectingNavigation(application);
         dispatchHumanClick(sendBtn);
       }
-      await sleep(2000);
+      await sleep(1100);
     }
 
+    if (await checkPopupTabTransferred(application)) {
+      return {
+        done: true,
+        status: 'awaiting_popup_tab',
+        notes: 'Redirected from Naukri to external company career tab.',
+      };
+    }
     if (detectPositiveSubmissionConfirmation()) {
       return {
         done: true,
@@ -4291,12 +5270,92 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
         notes: `Applied & verified on Naukri (${answeredCount} chatbot answer(s)).`,
       };
     }
+
+    const stillOpenDrawer = queryOneDeep(
+      document,
+      '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"]'
+    );
+    if (stillOpenDrawer && isElementVisible(stillOpenDrawer)) {
+      return {
+        done: true,
+        status: 'needs_human_click',
+        notes: 'Naukri chatbot still awaiting final response — left tab open.',
+      };
+    }
     return { done: false };
   }
 
   // ============================================================================
-  // 6. Strict Post-Submit Verifier (2-Round Closed-Loop Error Repair, Never Closes on Error)
+  // 6. Strict Post-Submit Verifier (Cross-Site Redirect Follow + 2-Round Error Repair)
   // ============================================================================
+  async function notifyBackgroundExpectingNavigation(application) {
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'CONTENT_EXPECTING_NAVIGATION_OR_POPUP',
+        applicationId: application?.id || '',
+        sourceUrl: window.location.href,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  function extractRootDomain(rawUrl = '') {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+      const parts = host.split('.');
+      return parts.length >= 2 ? parts.slice(-2).join('.') : host;
+    } catch {
+      return '';
+    }
+  }
+
+  async function handleRedirectInterstitialIfPresent(application) {
+    if (hasOpenApplicationModal() || countVisibleFormInputs(document) >= 2) {
+      return { handled: false };
+    }
+    const text = (document.body?.innerText || '').slice(0, 2600);
+    const isInterstitial =
+      /\b(redirecting\s+(you\s+)?to|taking\s+you\s+to|forwarding\s+(you\s+)?to|you\s+are\s+being\s+redirected|please\s+wait\s+while\s+we\s+redirect|leaving\s+\S+\s+and\s+going\s+to|click\s+here\s+if\s+you\s+are\s+not\s+redirected)\b/i.test(
+        text
+      );
+    if (!isInterstitial) return { handled: false };
+
+    showBanner('Portal redirecting to company career site — following redirect...', 'green');
+    const startUrl = window.location.href;
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 3600) {
+      await sleep(450);
+      if (await checkPopupTabTransferred(application)) {
+        return { handled: true, status: 'awaiting_popup_tab' };
+      }
+      if (window.location.href !== startUrl) {
+        return { handled: false }; // Already navigated in-place; continue normal apply flow!
+      }
+    }
+
+    const manualRedirectLink = queryAllDeep(document, 'a[href], button, [role="button"]').find(
+      (el) => {
+        if (!isElementVisible(el) || isButtonDisabled(el)) return false;
+        const bt = extractCleanButtonTexts(el).join(' ');
+        return /\b(click\s+here|continue|proceed|go\s+to\s+company|apply\s+on\s+company|open\s+link)\b/i.test(
+          bt
+        );
+      }
+    );
+    if (manualRedirectLink) {
+      await notifyBackgroundExpectingNavigation(application);
+      dispatchHumanClick(manualRedirectLink);
+      await sleep(1200);
+      if (await checkPopupTabTransferred(application)) {
+        return { handled: true, status: 'awaiting_popup_tab' };
+      }
+      return { handled: true, status: 'navigating_to_form' };
+    }
+
+    return { handled: true, status: 'navigating_to_form' };
+  }
+
   async function verifySubmissionOutcome({
     profile,
     application,
@@ -4307,8 +5366,21 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     totalFilled,
     totalAttached,
     repairAttempt = 0,
+    redirectDepth = 0,
   }) {
     await waitForSubmissionSettle(6200);
+
+    // 0a. Did clicking Submit / Apply open a new company career tab (even with rel="noopener")?
+    if (await checkPopupTabTransferred(application)) {
+      showBanner('Followed external redirect to company career tab — applying there...', 'green');
+      return { status: 'awaiting_popup_tab' };
+    }
+
+    // 0b. Did clicking Submit land on a "Redirecting you to company site..." interstitial?
+    const redirInterstitial = await handleRedirectInterstitialIfPresent(application);
+    if (redirInterstitial.handled) {
+      return { status: redirInterstitial.status };
+    }
 
     // 1. Did an Email-Apply popup open ("Send your resume to xyz@company.com")?
     const emailPopup = detectRecruiterEmailPopup();
@@ -4347,6 +5419,27 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
         attachedCount: totalAttached,
         closeTab: true,
       };
+    }
+
+    // 3b. Did clicking Submit redirect the SAME TAB to an external company career site (or new ATS domain) that still needs applying?
+    const beforeDomain = extractRootDomain(beforeUrl);
+    const nowDomain = extractRootDomain(window.location.href);
+    if (
+      redirectDepth < 2 &&
+      beforeDomain &&
+      nowDomain &&
+      beforeDomain !== nowDomain &&
+      visibleErrors.length === 0 &&
+      (findInitialApplyTrigger(application) ||
+        hasGenuineApplicationFormOnScreen() ||
+        findEmbeddedAtsIframe() ||
+        detectPortalLoginGate(document).isLoginGate)
+    ) {
+      showBanner(
+        `Redirected to ${nowDomain} — continuing application automatically on company site...`,
+        'green'
+      );
+      return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
     }
 
     // 4. Ask Gemini Page-State Verifier to inspect actual DOM errors, per-field errors, missed radios/checkboxes, popups, or confirmation
@@ -4453,6 +5546,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
         const btnToClick = retryButtons.submitBtn || submitBtn;
         if (btnToClick && isElementVisible(btnToClick) && !isButtonDisabled(btnToClick)) {
           await humanPause(550, 950);
+          await notifyBackgroundExpectingNavigation(application);
           dispatchHumanClick(btnToClick);
           return verifySubmissionOutcome({
             profile,
@@ -4464,11 +5558,12 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
             totalFilled: totalFilled + postFill.filledCount,
             totalAttached: Math.max(totalAttached, postFill.attachedCount),
             repairAttempt: repairAttempt + 1,
+            redirectDepth,
           });
         }
       }
 
-      // 6. If clicking Submit opened a secondary "Confirm & Send" dialog button, click it once and verify
+      // 6. If clicking Submit opened a secondary "Confirm & Send" or "Continue to Company Site" dialog button, click it once and verify
       if (
         analysis?.state === 'click_action' &&
         analysis.targetButtonId &&
@@ -4476,6 +5571,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
       ) {
         const confirmBtn = aiCheck.buttonMap.get(analysis.targetButtonId);
         if (confirmBtn && confirmBtn !== submitBtn && isElementVisible(confirmBtn)) {
+          await notifyBackgroundExpectingNavigation(application);
           dispatchHumanClick(confirmBtn);
           return verifySubmissionOutcome({
             profile,
@@ -4487,6 +5583,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
             totalFilled,
             totalAttached,
             repairAttempt: repairAttempt + 1,
+            redirectDepth,
           });
         }
       }
@@ -4506,7 +5603,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
   }
 
   // ============================================================================
-  // 7. End-to-End Autonomous Apply Orchestrator (14 ATS Skills + Auto Google SSO)
+  // 7. End-to-End Autonomous Apply Orchestrator (14 ATS Skills + Auto Google SSO + Cross-Site Redirects)
   // ============================================================================
   function findEmbeddedAtsIframe() {
     if (window !== window.top) return null;
@@ -4580,7 +5677,6 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     const host = window.location.hostname.toLowerCase();
     const pathAndQuery = `${window.location.pathname}${window.location.search}`.toLowerCase();
 
-    // Never treat an active multi-field job application form (without password or with >= 6 application fields) as a login gate
     const visiblePasswords = queryAllDeep(scope, 'input[type="password"]').filter((p) =>
       isElementVisible(p)
     );
@@ -4617,7 +5713,6 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
       return { isLoginGate: true, reason: 'Portal sign-in URL gate' };
     }
 
-    // Check if a sign-in modal/dialog popped up over the page (e.g. Naukri / Glassdoor / Wellfound / Cutshort login modal)
     const dialogs = queryAllDeep(
       document,
       '[role="dialog"], [aria-modal="true"], .modal, [class*="login-modal" i], [class*="auth-modal" i], [class*="signin" i]'
@@ -4646,7 +5741,6 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     const hostKey = `rp_google_sso_ts::${window.location.hostname.toLowerCase()}`;
     try {
       const prevTs = Number(sessionStorage.getItem(hostKey) || '0');
-      // Prevent loop if Google SSO was already clicked on this domain within the last 2.5 minutes
       if (prevTs && Date.now() - prevTs < 150000) {
         return { attempted: false };
       }
@@ -4657,7 +5751,6 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     let ssoBtn = findGoogleSsoButtonOnPage(document);
     if (!ssoBtn) return { attempted: false };
 
-    // If findGoogleSsoButton returned a cross-origin Google GSI iframe, check for an interactive parent wrapper; cross-origin iframes ignore synthetic .click()
     if (ssoBtn.tagName === 'IFRAME') {
       const clickableWrapper = ssoBtn.closest('button, a[href], [role="button"]');
       if (clickableWrapper && isElementVisible(clickableWrapper)) {
@@ -4692,11 +5785,10 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
   }
 
   async function checkPopupTabTransferred(application) {
-    if (!application?.id) return false;
     try {
       const resp = await chrome.runtime.sendMessage({
         type: 'CONTENT_CHECK_POPUP_TRANSFERRED',
-        applicationId: application.id,
+        applicationId: application?.id || '',
       });
       return Boolean(resp?.transferred);
     } catch {
@@ -4789,7 +5881,12 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
       if (submitBtn || nextBtn) return;
 
       const bodyLower = (document.body?.innerText || '').slice(0, 4000).toLowerCase();
-      if (bodyLower.includes('no longer accepting applications')) return;
+      if (
+        bodyLower.includes('no longer accepting applications') ||
+        /\b(redirecting\s+(you\s+)?to|please\s+wait\s+while\s+we\s+redirect)\b/.test(bodyLower)
+      ) {
+        return;
+      }
 
       if (detectPortalLoginGate().isLoginGate) return;
 
@@ -4827,6 +5924,1092 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     );
   }
 
+  async function executeAutonomousApplySteps(profile, application, redirectDepth = 0) {
+    // If worker tab navigated directly onto accounts.google.com during a redirect-based Google SSO flow, select user's Gmail automatically!
+    if (window.location.hostname.includes('accounts.google.com')) {
+      const assistRes = await handleGoogleAccountChooserAssist(profile?.email || '');
+      if (assistRes?.reason === 'human_verification_needed') {
+        return {
+          status: 'needs_human_click',
+          notes: 'Google Sign-In verification required once in Chrome — tab kept open.',
+          closeTab: false,
+        };
+      }
+      return { status: 'awaiting_google_sso' };
+    }
+
+    // Wait for SPA job details / Apply button / SmartApply step to finish hydrating in background tabs
+    await waitForPortalPageHydration(6000);
+
+    // Follow "Redirecting you to company site..." interstitial pages automatically!
+    const upfrontRedirect = await handleRedirectInterstitialIfPresent(application);
+    if (upfrontRedirect.handled) {
+      return { status: upfrontRedirect.status };
+    }
+
+    // 0. Portal HTTP 429 / Too Many Requests rate-limit shield
+    if (detectRateLimitOr429Page()) {
+      showBanner(
+        'Portal rate limit (Too Many Requests) detected — pausing this portal for today & keeping job queued for tomorrow.',
+        'amber'
+      );
+      return {
+        status: 'rate_limited_cooldown',
+        notes: 'Portal rate limit (Too Many Requests) detected — paused portal for today.',
+        closeTab: true,
+        skipServerUpdate: true,
+      };
+    }
+
+    // 0b. Strict 3-attempt bound per job on the same document URL
+    const attemptKey = `${application?.id || 'manual'}::${window.location.href.split('#')[0]}`;
+    window.__ROLEPILOT_DOC_ATTEMPTS_MAP__ = window.__ROLEPILOT_DOC_ATTEMPTS_MAP__ || {};
+    window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] =
+      (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] || 0) + 1;
+    if (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] > 3) {
+      const boundMsg =
+        'Stopped after 3 attempts on this page — kept this 1 tab open for your action & moving on.';
+      showBanner(boundMsg, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: boundMsg,
+        closeTab: false,
+      };
+    }
+
+    // 1. Already applied confirmation?
+    if (detectPositiveSubmissionConfirmation()) {
+      showBanner('Application confirmed on portal!', 'green');
+      return {
+        status: 'applied_form',
+        notes: 'Application confirmed on portal.',
+        closeTab: true,
+      };
+    }
+
+    const host = window.location.hostname.toLowerCase();
+
+    // Check closed / expired job banners on LinkedIn & Indeed
+    const earlyBodyText = (document.body?.innerText || '').slice(0, 5000).toLowerCase();
+    if (
+      earlyBodyText.includes('no longer accepting applications') ||
+      earlyBodyText.includes('this job has expired') ||
+      earlyBodyText.includes('position has been filled')
+    ) {
+      showBanner('Job is closed / no longer accepting applications — skipped cleanly.', 'amber');
+      return {
+        status: 'skipped_portal_limit',
+        notes: 'Job is closed / no longer accepting applications on portal.',
+        closeTab: true,
+      };
+    }
+
+    // 2. Embedded cross-origin ATS iframe already open on page (e.g. Indeed SmartApply or Greenhouse embed)?
+    if (findEmbeddedAtsIframe()) {
+      return { status: 'delegate_to_iframe' };
+    }
+
+    // 3. Email-only application notice or popup already visible?
+    const upfrontEmailPopup = detectRecruiterEmailPopup();
+    if (upfrontEmailPopup) {
+      return convertJobToEmailOutreach(
+        application,
+        upfrontEmailPopup.recruiterEmail,
+        upfrontEmailPopup.instructions
+      );
+    }
+
+    // 4. Upfront CAPTCHA / OTP / Portal limit check
+    const initialGate = detectCaptchaOrOtpGate();
+    if (initialGate === 'PORTAL_LIMIT') {
+      showBanner('Company portal application limit active — skipped cleanly.', 'amber');
+      return {
+        status: 'skipped_portal_limit',
+        notes: 'Company portal application limit reached.',
+        closeTab: true,
+      };
+    }
+    if (initialGate) {
+      await fillAndValidateVisibleForm(profile, application);
+      showBanner(`RolePilot paused: ${initialGate}`, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: initialGate,
+        closeTab: false,
+      };
+    }
+
+    // 5. Upfront Login Gate -> Automatically attempt "Continue with Google" / "Sign in with Google"!
+    const upfrontLogin = detectPortalLoginGate(document);
+    if (upfrontLogin.isLoginGate) {
+      const ssoAttempt = await attemptAutomaticGoogleSsoLogin(application);
+      if (ssoAttempt.attempted) {
+        return { status: ssoAttempt.status };
+      }
+      showBanner(`${upfrontLogin.reason} — sign in once in this open tab.`, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: `${upfrontLogin.reason} (no automatic Google sign-in button available).`,
+        closeTab: false,
+      };
+    }
+
+    // 5b. If Naukri chatbot drawer is ALREADY open on the page right now, handle it directly!
+    if (host.includes('naukri.com')) {
+      const existingDrawer = queryOneDeep(
+        document,
+        '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"]'
+      );
+      if (existingDrawer && isElementVisible(existingDrawer)) {
+        const naukriRes = await handleNaukriChatbotFlow(profile, application);
+        if (naukriRes.status === 'redirected_same_tab' && redirectDepth < 2) {
+          return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+        }
+        if (naukriRes.done) {
+          if (naukriRes.notes) {
+            showBanner(naukriRes.notes, naukriRes.status === 'applied_form' ? 'green' : 'amber');
+          }
+          return {
+            status: naukriRes.status,
+            notes: naukriRes.notes || '',
+            missingQuestions: naukriRes.missingQuestions,
+            closeTab: naukriRes.status === 'applied_form',
+          };
+        }
+      }
+    }
+
+    // 6. Phase A: Click Main-Job Initial Apply Button (and smartly handle post-Apply "Apply with Resume" / "Autofill with Resume" vs "Apply Manually" popups & external redirects!)
+    const waitForResumeParseSettle = async (maxMs = 7000) => {
+      await sleep(1350);
+      const start = Date.now();
+      while (Date.now() - start < maxMs) {
+        const r = getActiveFormRoot();
+        const snippet = (r.innerText || '').slice(0, 2600);
+        const isParsingBusy =
+          /\b(uploading|parsing|analyzing|extracting|reading\s+your\s+resume|processing\s+(your\s+)?resume|autofilling|please\s+wait)\b/i.test(
+            snippet
+          ) ||
+          Boolean(
+            queryOneDeep(
+              r,
+              '[aria-busy="true"], [data-automation-id*="loading" i], [class*="loading-spinner" i], [class*="progressBar" i]'
+            )
+          );
+        if (!isParsingBusy) {
+          const { nextBtn } = findFormActionButtons(r, { hasFormControls: true });
+          if (hasGenuineApplicationFormOnScreen() || nextBtn) {
+            return;
+          }
+        }
+        await sleep(450);
+      }
+    };
+
+    const executeApplyMethodChoiceAndStartForm = async (choice) => {
+      if (!choice?.el) return { handled: false };
+
+      if (choice.kind !== 'apply_with_resume') {
+        showBanner(`RolePilot clicking "${choice.label}" to start application...`, 'green');
+        await humanPause(650, 1200);
+        await notifyBackgroundExpectingNavigation(application);
+        dispatchHumanClick(choice.el);
+        await sleep(1500);
+        if (await checkPopupTabTransferred(application)) {
+          return { handled: true, earlyStatus: 'awaiting_popup_tab' };
+        }
+        if (findEmbeddedAtsIframe()) {
+          return { handled: true, earlyStatus: 'delegate_to_iframe' };
+        }
+        return { handled: true, resumeUploaded: false };
+      }
+
+      // Priority path: "Apply with Resume" / "Autofill with Resume"
+      showBanner(
+        `RolePilot selecting "${choice.label}" & uploading Resume PDF to start application...`,
+        'green'
+      );
+
+      let directFileInp = null;
+      if (choice.el.tagName === 'LABEL') {
+        const forId = choice.el.getAttribute('for');
+        const rootNode = choice.el.getRootNode?.() || document;
+        const linked =
+          forId && typeof rootNode.getElementById === 'function'
+            ? rootNode.getElementById(forId)
+            : forId
+              ? document.getElementById(forId)
+              : null;
+        directFileInp =
+          (linked && linked.type === 'file' ? linked : null) ||
+          choice.el.querySelector('input[type="file"]:not([disabled])');
+      } else {
+        directFileInp = choice.el.querySelector?.('input[type="file"]:not([disabled])') || null;
+      }
+
+      let resumeUploadedInPopup = false;
+      if (directFileInp) {
+        const directAttach = attachResumePdfToFileInputs(
+          profile,
+          directFileInp.parentElement || document
+        );
+        resumeUploadedInPopup = directAttach.attachedCount > 0;
+      } else {
+        await humanPause(650, 1200);
+        await notifyBackgroundExpectingNavigation(application);
+        dispatchHumanClick(choice.el);
+      }
+
+      const uploadPollStart = Date.now();
+      while (Date.now() - uploadPollStart < 5600) {
+        if (!resumeUploadedInPopup) {
+          await sleep(500);
+        }
+
+        if (await checkPopupTabTransferred(application)) {
+          return { handled: true, earlyStatus: 'awaiting_popup_tab' };
+        }
+        if (findEmbeddedAtsIframe()) {
+          return { handled: true, earlyStatus: 'delegate_to_iframe' };
+        }
+
+        if (!resumeUploadedInPopup) {
+          const activeRoot = getActiveFormRoot();
+          let upRes = attachResumePdfToFileInputs(profile, activeRoot);
+          if (upRes.attachedCount === 0 && activeRoot !== document) {
+            upRes = attachResumePdfToFileInputs(profile, document);
+          }
+          if (upRes.attachedCount > 0) {
+            resumeUploadedInPopup = true;
+          }
+        }
+
+        if (resumeUploadedInPopup) {
+          showBanner(
+            'Uploaded Resume PDF — waiting for portal to autofill & start application...',
+            'green'
+          );
+          await waitForResumeParseSettle(7000);
+
+          if (await checkPopupTabTransferred(application)) {
+            return { handled: true, earlyStatus: 'awaiting_popup_tab' };
+          }
+
+          const uploadRoot = getActiveFormRoot();
+          if (countVisibleFormInputs(uploadRoot) <= 2) {
+            const { nextBtn } = findFormActionButtons(uploadRoot, { hasFormControls: true });
+            const confirmUploadBtn =
+              nextBtn ||
+              queryAllDeep(
+                uploadRoot,
+                'button[data-automation-id="bottom-navigation-next-button"], button, input[type="submit"], input[type="button"], [role="button"]'
+              ).find((b) => {
+                if (!isElementVisible(b) || isButtonDisabled(b)) return false;
+                if (isInsideNonApplicationSection(b)) return false;
+                const bt = extractCleanButtonTexts(b).join(' ');
+                return /^(continue|next|next\s+step|proceed|start\s+application|begin\s+application|continue\s+to\s+application|save\s+(&|and)\s+continue|upload\s+(&|and)\s+continue|parse\s+(&|and)\s+continue|confirm\s+(&|and)\s+continue|confirm|done)$/i.test(
+                  bt
+                );
+              });
+
+            if (confirmUploadBtn) {
+              const cLabel = (extractCleanButtonTexts(confirmUploadBtn)[0] || 'Continue').slice(
+                0,
+                36
+              );
+              showBanner(
+                `Resume parsed! Clicking "${cLabel}" to open pre-filled application...`,
+                'green'
+              );
+              await humanPause(700, 1300);
+              await notifyBackgroundExpectingNavigation(application);
+              dispatchHumanClick(confirmUploadBtn);
+              await sleep(1600);
+              await waitForStepContentSettle(4000);
+            }
+          }
+          return { handled: true, resumeUploaded: true };
+        }
+
+        if (detectPortalLoginGate(document).isLoginGate) {
+          break;
+        }
+
+        if (hasGenuineApplicationFormOnScreen()) {
+          break;
+        }
+      }
+
+      return { handled: true, resumeUploaded: resumeUploadedInPopup };
+    };
+
+    const hasOpenModal = hasOpenApplicationModal();
+    const upfrontResumeChoice = !hasOpenModal ? findApplyMethodChoiceAction(new Set(), false) : null;
+    const dedicatedPortalTrigger =
+      !hasOpenModal && upfrontResumeChoice?.kind !== 'apply_with_resume'
+        ? findDedicatedPortalApplyButton()
+        : null;
+
+    if (
+      !hasOpenModal &&
+      (upfrontResumeChoice?.kind === 'apply_with_resume' ||
+        dedicatedPortalTrigger ||
+        !hasGenuineApplicationFormOnScreen())
+    ) {
+      let trigger =
+        (upfrontResumeChoice?.kind === 'apply_with_resume' ? upfrontResumeChoice : null) ||
+        dedicatedPortalTrigger ||
+        findInitialApplyTrigger(application);
+
+      if (!trigger) {
+        const aiFind = await askAiForActionOrVerification('find_action', application, document);
+        if (aiFind?.analysis?.state === 'recruiter_email_popup' && aiFind.analysis.recruiterEmail) {
+          return convertJobToEmailOutreach(
+            application,
+            aiFind.analysis.recruiterEmail,
+            aiFind.analysis.emailInstructions
+          );
+        }
+        if (
+          aiFind?.analysis?.state === 'click_action' &&
+          aiFind.analysis.targetButtonId &&
+          aiFind.buttonMap.has(aiFind.analysis.targetButtonId)
+        ) {
+          const pickedEl = aiFind.buttonMap.get(aiFind.analysis.targetButtonId);
+          const pickedText = extractCleanButtonTexts(pickedEl).join(' ');
+          trigger = {
+            el: pickedEl,
+            kind: APPLY_WITH_RESUME_ACTION_REGEX.test(pickedText)
+              ? 'apply_with_resume'
+              : 'ai_detected_apply',
+            label: (pickedText || 'Apply').slice(0, 48),
+          };
+        }
+      }
+
+      if (trigger?.el) {
+        const beforeClickUrl = window.location.href;
+        const beforeClickDomain = extractRootDomain(beforeClickUrl);
+
+        if (trigger.kind === 'apply_with_resume') {
+          const directChoiceOutcome = await executeApplyMethodChoiceAndStartForm(trigger);
+          if (directChoiceOutcome?.earlyStatus) {
+            return { status: directChoiceOutcome.earlyStatus };
+          }
+        } else {
+          const btnLabel = (extractCleanButtonTexts(trigger.el)[0] || 'Apply').slice(0, 40);
+          showBanner(`RolePilot clicking main "${btnLabel}" button...`, 'green');
+
+          await humanPause(950, 1850);
+          await notifyBackgroundExpectingNavigation(application);
+          dispatchHumanClick(trigger.el);
+
+          const clickedChoiceEls = new Set([trigger.el]);
+          const waitStart = Date.now();
+          while (Date.now() - waitStart < 5800) {
+            await sleep(520);
+
+            if (await checkPopupTabTransferred(application)) {
+              return { status: 'awaiting_popup_tab' };
+            }
+
+            if (window.location.href !== beforeClickUrl && !hasGenuineApplicationFormOnScreen()) {
+              await sleep(900);
+            }
+
+            if (findEmbeddedAtsIframe()) {
+              return { status: 'delegate_to_iframe' };
+            }
+
+            if (hasOpenApplicationModal()) {
+              await sleep(350);
+              break;
+            }
+
+            const popupChoice = findApplyMethodChoiceAction(clickedChoiceEls, true);
+            if (popupChoice?.el) {
+              if (
+                popupChoice.kind === 'apply_manually_fallback' &&
+                Date.now() - waitStart < 950
+              ) {
+                await sleep(400);
+                const recheckChoice =
+                  findApplyMethodChoiceAction(clickedChoiceEls, true) || popupChoice;
+                clickedChoiceEls.add(recheckChoice.el);
+                const choiceOutcome = await executeApplyMethodChoiceAndStartForm(recheckChoice);
+                if (choiceOutcome?.earlyStatus) {
+                  return { status: choiceOutcome.earlyStatus };
+                }
+                if (choiceOutcome?.resumeUploaded || hasGenuineApplicationFormOnScreen()) {
+                  break;
+                }
+              } else {
+                clickedChoiceEls.add(popupChoice.el);
+                const choiceOutcome = await executeApplyMethodChoiceAndStartForm(popupChoice);
+                if (choiceOutcome?.earlyStatus) {
+                  return { status: choiceOutcome.earlyStatus };
+                }
+                if (choiceOutcome?.resumeUploaded || hasGenuineApplicationFormOnScreen()) {
+                  break;
+                }
+              }
+            }
+
+            if (
+              detectRecruiterEmailPopup() ||
+              detectPositiveSubmissionConfirmation(beforeClickUrl) ||
+              detectPortalLoginGate(document).isLoginGate ||
+              hasGenuineApplicationFormOnScreen() ||
+              (window.location.href !== beforeClickUrl && countVisibleFormInputs() >= 2)
+            ) {
+              break;
+            }
+          }
+        }
+
+        if (await checkPopupTabTransferred(application)) {
+          return { status: 'awaiting_popup_tab' };
+        }
+
+        const postApplyInterstitial = await handleRedirectInterstitialIfPresent(application);
+        if (postApplyInterstitial.handled) {
+          return { status: postApplyInterstitial.status };
+        }
+
+        // If clicking Apply redirected the SAME TAB onto a brand-new external company domain (e.g. Naukri/Indeed/Instahyre -> Workday/Greenhouse/company careers), run full flow on the new domain!
+        const afterClickDomain = extractRootDomain(window.location.href);
+        if (
+          redirectDepth < 2 &&
+          beforeClickDomain &&
+          afterClickDomain &&
+          beforeClickDomain !== afterClickDomain
+        ) {
+          showBanner(
+            `Redirected to ${afterClickDomain} — applying automatically on company career site...`,
+            'green'
+          );
+          return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+        }
+
+        const afterClickEmailPopup = detectRecruiterEmailPopup();
+        if (afterClickEmailPopup) {
+          return convertJobToEmailOutreach(
+            application,
+            afterClickEmailPopup.recruiterEmail,
+            afterClickEmailPopup.instructions
+          );
+        }
+
+        if (findEmbeddedAtsIframe()) {
+          return { status: 'delegate_to_iframe' };
+        }
+
+        const postClickLogin = detectPortalLoginGate(document);
+        if (postClickLogin.isLoginGate) {
+          const ssoPostClick = await attemptAutomaticGoogleSsoLogin(application);
+          if (ssoPostClick.attempted) {
+            return { status: ssoPostClick.status };
+          }
+          showBanner('Portal account sign-in required — tab left open & moving on.', 'amber');
+          return {
+            status: 'needs_human_click',
+            notes: 'Portal account sign-in required after clicking Apply.',
+            closeTab: false,
+          };
+        }
+
+        if (host.includes('naukri.com')) {
+          if (trigger.kind === 'external_redirect') {
+            // Wait up to 3.5s more in case Naukri's external redirect tab or same-tab redirect takes a moment
+            for (let k = 0; k < 5; k += 1) {
+              await sleep(650);
+              if (await checkPopupTabTransferred(application)) {
+                return { status: 'awaiting_popup_tab' };
+              }
+              if (!window.location.hostname.toLowerCase().includes('naukri.com') && redirectDepth < 2) {
+                return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+              }
+            }
+            return { status: 'awaiting_popup_tab' };
+          }
+
+          const naukriRes = await handleNaukriChatbotFlow(profile, application);
+          if (naukriRes.status === 'redirected_same_tab' && redirectDepth < 2) {
+            return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+          }
+          if (naukriRes.done) {
+            if (naukriRes.notes) {
+              showBanner(
+                naukriRes.notes,
+                naukriRes.status === 'applied_form' ? 'green' : 'amber'
+              );
+            }
+            return {
+              status: naukriRes.status,
+              notes: naukriRes.notes || '',
+              missingQuestions: naukriRes.missingQuestions,
+              closeTab: naukriRes.status === 'applied_form',
+            };
+          }
+          if (detectPositiveSubmissionConfirmation()) {
+            showBanner('Verified: applied automatically on Naukri!', 'green');
+            return {
+              status: 'applied_form',
+              notes: 'Verified applied on Naukri.',
+              closeTab: true,
+            };
+          }
+        }
+      }
+    }
+
+    // 7. Phase B: Multi-Step Wizard (Read & Fill ALL Fields -> Click Next/Review/Submit -> Detect Errors -> Repair & Retry)
+    let totalFilled = 0;
+    let totalAttached = 0;
+    let lastDisabledSubmitBtn = null;
+    let lastStepFingerprint = '';
+    let sameStepAttempts = 0;
+
+    for (let wizardStep = 0; wizardStep < 16; wizardStep += 1) {
+      await waitForStepContentSettle(3600);
+
+      if (detectRateLimitOr429Page()) {
+        showBanner(
+          'Portal rate limit (Too Many Requests) detected — pausing portal for today & keeping job queued.',
+          'amber'
+        );
+        return {
+          status: 'rate_limited_cooldown',
+          notes: 'Portal rate limit (Too Many Requests) detected — paused portal for today.',
+          closeTab: true,
+          skipServerUpdate: true,
+        };
+      }
+
+      if (await checkPopupTabTransferred(application)) {
+        return { status: 'awaiting_popup_tab' };
+      }
+
+      const stepRedirect = await handleRedirectInterstitialIfPresent(application);
+      if (stepRedirect.handled) {
+        return { status: stepRedirect.status };
+      }
+
+      if (detectPositiveSubmissionConfirmation()) {
+        showBanner('Verified: application submitted!', 'green');
+        return {
+          status: 'applied_form',
+          notes: `Verified submitted (${totalFilled} fields + Resume PDF).`,
+          closeTab: true,
+        };
+      }
+
+      const emailPopupMid = detectRecruiterEmailPopup();
+      if (emailPopupMid) {
+        return convertJobToEmailOutreach(
+          application,
+          emailPopupMid.recruiterEmail,
+          emailPopupMid.instructions
+        );
+      }
+
+      const stepGate = detectCaptchaOrOtpGate();
+      if (stepGate === 'PORTAL_LIMIT') {
+        return {
+          status: 'skipped_portal_limit',
+          notes: 'Company portal application limit reached.',
+          closeTab: true,
+        };
+      }
+      if (stepGate) {
+        showBanner(`Paused for human verification: ${stepGate}`, 'amber');
+        return {
+          status: 'needs_human_click',
+          notes: stepGate,
+          closeTab: false,
+        };
+      }
+
+      // If Naukri chatbot drawer opened asynchronously right as Phase B started, route strictly to Naukri chatbot driver (never generic attachResumePdfToFileInputs!)
+      if (window.location.hostname.toLowerCase().includes('naukri.com')) {
+        const lateDrawer = queryOneDeep(
+          document,
+          '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"]'
+        );
+        if (lateDrawer && isElementVisible(lateDrawer)) {
+          const nkRes = await handleNaukriChatbotFlow(profile, application);
+          if (nkRes.status === 'redirected_same_tab' && redirectDepth < 2) {
+            return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+          }
+          if (nkRes.done) {
+            if (nkRes.notes) {
+              showBanner(nkRes.notes, nkRes.status === 'applied_form' ? 'green' : 'amber');
+            }
+            return {
+              status: nkRes.status,
+              notes: nkRes.notes || '',
+              missingQuestions: nkRes.missingQuestions,
+              closeTab: nkRes.status === 'applied_form',
+            };
+          }
+        }
+      }
+
+      if (wizardStep === 0 && !hasOpenApplicationModal() && !hasGenuineApplicationFormOnScreen()) {
+        const latePopupChoice = findApplyMethodChoiceAction(new Set(), true);
+        if (latePopupChoice?.el) {
+          const lateOutcome = await executeApplyMethodChoiceAndStartForm(latePopupChoice);
+          if (lateOutcome?.earlyStatus) {
+            return { status: lateOutcome.earlyStatus };
+          }
+        }
+      }
+
+      const stepLoginGate = detectPortalLoginGate(getActiveFormRoot());
+      if (stepLoginGate.isLoginGate) {
+        const ssoMid = await attemptAutomaticGoogleSsoLogin(application);
+        if (ssoMid.attempted) {
+          return { status: ssoMid.status };
+        }
+        const pwdGateMsg =
+          'Portal account sign-in / registration required — kept this 1 tab open for your sign-in.';
+        showBanner(pwdGateMsg, 'amber');
+        return {
+          status: 'needs_human_click',
+          notes: pwdGateMsg,
+          closeTab: false,
+        };
+      }
+
+      const mountPollStart = Date.now();
+      while (
+        Date.now() - mountPollStart < 1400 &&
+        countVisibleFormInputs(getActiveFormRoot()) === 0
+      ) {
+        await sleep(280);
+      }
+
+      await preScrollFormToMountFields(getActiveFormRoot());
+
+      const stepFill = await fillAndValidateVisibleForm(profile, application);
+      totalFilled += stepFill.filledCount;
+      totalAttached = Math.max(totalAttached, stepFill.attachedCount);
+
+      const activeRootNow = getActiveFormRoot();
+      const stepHeadingNow = getActiveStepHeading(activeRootNow);
+      const currentFingerprint = `${window.location.href}|${stepHeadingNow}|${stepFill.totalControlsCount}|${Array.from(
+        stepFill.taggedFieldMap.values()
+      )
+        .slice(0, 8)
+        .map((m) => m.label)
+        .join('|')}`;
+      if (wizardStep > 0 && currentFingerprint === lastStepFingerprint) {
+        sameStepAttempts += 1;
+        if (sameStepAttempts >= 3) {
+          const stallMsg =
+            'Form step did not advance after 3 attempts — kept this 1 tab open for your action.';
+          showBanner(stallMsg, 'amber');
+          return {
+            status: 'needs_human_click',
+            notes: stallMsg,
+            filledCount: totalFilled,
+            attachedCount: totalAttached,
+            closeTab: false,
+          };
+        }
+      } else {
+        lastStepFingerprint = currentFingerprint;
+        sameStepAttempts = 1;
+      }
+
+      if (stepFill.requiredNonResumeLabel) {
+        const fileNote = `Portal requires a mandatory non-resume file upload (${stepFill.requiredNonResumeLabel}) — tab kept open.`;
+        showBanner(fileNote, 'amber');
+        return {
+          status: 'needs_human_click',
+          notes: fileNote.slice(0, 500),
+          filledCount: totalFilled,
+          attachedCount: totalAttached,
+          closeTab: false,
+        };
+      }
+
+      if (!stepFill.aiSucceeded) {
+        const msgTxt = `Gemini AI field resolver failed (${stepFill.aiError || 'check Gemini API key'}) — tab kept open.`;
+        showBanner(msgTxt, 'amber');
+        return {
+          status: 'needs_human_click',
+          notes: msgTxt.slice(0, 500),
+          filledCount: totalFilled,
+          attachedCount: totalAttached,
+          closeTab: false,
+        };
+      }
+
+      if (stepFill.missingQuestions.length > 0) {
+        const qSummary = stepFill.missingQuestions
+          .slice(0, 3)
+          .map((q) => q.question)
+          .join('; ');
+        renderMissingDetailsOverlay(application, stepFill.missingQuestions);
+        showBanner(
+          `Paused: needs personal detail (${qSummary.slice(0, 85)}) — answer once in clean card.`,
+          'amber'
+        );
+        return {
+          status: 'needs_human_click',
+          notes: `Missing personal/legal detail(s): ${qSummary}`.slice(0, 500),
+          missingQuestions: stepFill.missingQuestions,
+          filledCount: totalFilled,
+          attachedCount: totalAttached,
+          closeTab: false,
+        };
+      }
+
+      const root = getActiveFormRoot();
+      scrollFormToRevealActions(root);
+
+      const hasFormControls =
+        root !== document ||
+        hasOpenApplicationModal() ||
+        hasGenuineApplicationFormOnScreen() ||
+        stepFill.totalControlsCount > 0 ||
+        totalFilled > 0 ||
+        totalAttached > 0;
+
+      let { submitBtn, nextBtn, disabledSubmitBtn } = await waitForActionButtonsReady(5600, {
+        hasFormControls,
+      });
+      if (disabledSubmitBtn) lastDisabledSubmitBtn = disabledSubmitBtn;
+
+      const lateGate = detectCaptchaOrOtpGate();
+      if (lateGate && lateGate !== 'PORTAL_LIMIT') {
+        showBanner(`Paused for human verification: ${lateGate}`, 'amber');
+        return {
+          status: lateGate === 'PORTAL_LIMIT' ? 'skipped_portal_limit' : 'needs_human_click',
+          notes: lateGate,
+          closeTab: false,
+        };
+      }
+
+      if (!submitBtn && !nextBtn) {
+        const aiBtn = await askAiForActionOrVerification('find_action', application, root);
+        if (aiBtn?.analysis?.state === 'recruiter_email_popup' && aiBtn.analysis.recruiterEmail) {
+          return convertJobToEmailOutreach(
+            application,
+            aiBtn.analysis.recruiterEmail,
+            aiBtn.analysis.emailInstructions
+          );
+        }
+        if (aiBtn?.analysis?.state === 'confirmed_submitted') {
+          showBanner('Verified: application submitted!', 'green');
+          return {
+            status: 'applied_form',
+            notes: 'Verified submitted on portal.',
+            closeTab: true,
+          };
+        }
+        if (aiBtn?.analysis?.state === 'human_gate') {
+          const gateMsg = aiBtn.analysis.humanGateReason || 'Human verification required on page';
+          showBanner(`Paused: ${gateMsg}`, 'amber');
+          return {
+            status: 'needs_human_click',
+            notes: gateMsg,
+            closeTab: false,
+          };
+        }
+        if (
+          aiBtn?.analysis?.state === 'click_action' &&
+          aiBtn.analysis.targetButtonId &&
+          aiBtn.buttonMap.has(aiBtn.analysis.targetButtonId)
+        ) {
+          const picked = aiBtn.buttonMap.get(aiBtn.analysis.targetButtonId);
+          const pickedText = extractCleanButtonTexts(picked).join(' ').toLowerCase();
+          if (
+            aiBtn.analysis.buttonIntent === 'submit' ||
+            /\b(submit|send application|finish|complete application)\b/.test(pickedText)
+          ) {
+            submitBtn = picked;
+          } else {
+            nextBtn = picked;
+          }
+        }
+      }
+
+      if (submitBtn) {
+        const beforeUrl = window.location.href;
+        const beforeInputCount = countVisibleFormInputs(root);
+        const submitLabel = (extractCleanButtonTexts(submitBtn)[0] || 'Submit').slice(0, 42);
+        showBanner(`Clicking "${submitLabel}" & verifying confirmation...`, 'green');
+        await humanPause(850, 1650);
+        await notifyBackgroundExpectingNavigation(application);
+        dispatchHumanClick(submitBtn);
+
+        return verifySubmissionOutcome({
+          profile,
+          application,
+          submitBtn,
+          beforeUrl,
+          beforeInputCount,
+          taggedFieldMap: stepFill.taggedFieldMap,
+          totalFilled,
+          totalAttached,
+          repairAttempt: 0,
+          redirectDepth,
+        });
+      }
+
+      if (nextBtn) {
+        const beforeStepUrl = window.location.href;
+        const beforeStepDomain = extractRootDomain(beforeStepUrl);
+        const beforeHeading = getActiveStepHeading(root);
+        const beforeCtrlSig = buildQuickControlSignature(root);
+        const nextLabel = (extractCleanButtonTexts(nextBtn)[0] || 'Next').slice(0, 38);
+        showBanner(`Filled step ${wizardStep + 1} — clicking "${nextLabel}"...`, 'green');
+
+        await humanPause(750, 1450);
+        await notifyBackgroundExpectingNavigation(application);
+        dispatchHumanClick(nextBtn);
+        await sleep(1850);
+        await waitForStepContentSettle(3600);
+
+        if (await checkPopupTabTransferred(application)) {
+          return { status: 'awaiting_popup_tab' };
+        }
+
+        const nextRedirect = await handleRedirectInterstitialIfPresent(application);
+        if (nextRedirect.handled) {
+          return { status: nextRedirect.status };
+        }
+
+        const afterStepDomain = extractRootDomain(window.location.href);
+        if (
+          redirectDepth < 2 &&
+          beforeStepDomain &&
+          afterStepDomain &&
+          beforeStepDomain !== afterStepDomain
+        ) {
+          showBanner(
+            `Redirected to ${afterStepDomain} — continuing application on company site...`,
+            'green'
+          );
+          return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+        }
+
+        if (detectPositiveSubmissionConfirmation(beforeStepUrl)) {
+          showBanner('Verified: application submitted!', 'green');
+          return {
+            status: 'applied_form',
+            notes: `Verified submitted (${totalFilled} fields + Resume PDF).`,
+            filledCount: totalFilled,
+            attachedCount: totalAttached,
+            closeTab: true,
+          };
+        }
+
+        let activeTaggedMap = stepFill.taggedFieldMap;
+        let afterRoot = getActiveFormRoot();
+        let afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
+        let stepStalled =
+          window.location.href === beforeStepUrl &&
+          getActiveStepHeading(afterRoot) === beforeHeading &&
+          buildQuickControlSignature(afterRoot) === beforeCtrlSig;
+
+        for (
+          let fixRound = 0;
+          fixRound < 2 && (afterStepErrors.length > 0 || stepStalled);
+          fixRound += 1
+        ) {
+          const stepCheck = await askAiForActionOrVerification(
+            'verify_submit',
+            application,
+            afterRoot,
+            beforeStepUrl,
+            activeTaggedMap
+          );
+
+          if (
+            Array.isArray(stepCheck?.analysis?.missingQuestions) &&
+            stepCheck.analysis.missingQuestions.length > 0
+          ) {
+            const qSummary = stepCheck.analysis.missingQuestions
+              .slice(0, 3)
+              .map((q) => q.question)
+              .join('; ');
+            renderMissingDetailsOverlay(application, stepCheck.analysis.missingQuestions);
+            showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
+            return {
+              status: 'needs_human_click',
+              notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+              missingQuestions: stepCheck.analysis.missingQuestions,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+
+          let stepFixed = false;
+          if (Array.isArray(stepCheck?.analysis?.fieldFixes)) {
+            for (const fix of stepCheck.analysis.fieldFixes) {
+              const entry = activeTaggedMap.get(fix.fieldId);
+              if (entry && (await applyTaggedControlFix(entry, fix.fixedValue))) {
+                stepFixed = true;
+              }
+            }
+          }
+
+          const repairFill = await fillAndValidateVisibleForm(profile, application);
+          if (repairFill.filledCount > 0) {
+            totalFilled += repairFill.filledCount;
+            stepFixed = true;
+          }
+          if (repairFill.taggedFieldMap?.size) {
+            activeTaggedMap = repairFill.taggedFieldMap;
+          }
+          if (repairFill.missingQuestions.length > 0) {
+            const qSummary = repairFill.missingQuestions
+              .slice(0, 3)
+              .map((q) => q.question)
+              .join('; ');
+            renderMissingDetailsOverlay(application, repairFill.missingQuestions);
+            showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
+            return {
+              status: 'needs_human_click',
+              notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+              missingQuestions: repairFill.missingQuestions,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+
+          if (!stepFixed) {
+            if (afterStepErrors.length > 0) {
+              const errMsg = stepCheck?.analysis?.errorSummary || afterStepErrors[0];
+              showBanner(`Form step validation error: ${errMsg}`, 'red');
+              return {
+                status: 'needs_human_click',
+                notes: `Form step validation error: ${errMsg}`.slice(0, 500),
+                filledCount: totalFilled,
+                attachedCount: totalAttached,
+                closeTab: false,
+              };
+            }
+            break;
+          }
+
+          scrollFormToRevealActions(getActiveFormRoot());
+          const retryActions = findFormActionButtons(getActiveFormRoot(), {
+            hasFormControls: true,
+          });
+          const retryNext = retryActions.nextBtn || nextBtn;
+          if (!retryNext || !isElementVisible(retryNext) || isButtonDisabled(retryNext)) {
+            break;
+          }
+
+          showBanner(
+            `Auto-fixed step validation error (round ${fixRound + 1}/2) — continuing...`,
+            'green'
+          );
+          await humanPause(550, 950);
+          await notifyBackgroundExpectingNavigation(application);
+          dispatchHumanClick(retryNext);
+          await sleep(1900);
+          await waitForStepContentSettle(3600);
+
+          afterRoot = getActiveFormRoot();
+          afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
+          stepStalled =
+            window.location.href === beforeStepUrl &&
+            getActiveStepHeading(afterRoot) === beforeHeading &&
+            buildQuickControlSignature(afterRoot) === beforeCtrlSig;
+        }
+
+        if (afterStepErrors.length > 0 && stepStalled) {
+          const errMsg = afterStepErrors[0];
+          showBanner(`Form step validation error: ${errMsg}`, 'red');
+          return {
+            status: 'needs_human_click',
+            notes: `Form step validation error: ${errMsg}`.slice(0, 500),
+            filledCount: totalFilled,
+            attachedCount: totalAttached,
+            closeTab: false,
+          };
+        }
+
+        continue;
+      }
+
+      break;
+    }
+
+    if (await checkPopupTabTransferred(application)) {
+      return { status: 'awaiting_popup_tab' };
+    }
+
+    const lateInterstitial = await handleRedirectInterstitialIfPresent(application);
+    if (lateInterstitial.handled) {
+      return { status: lateInterstitial.status };
+    }
+
+    if (detectPositiveSubmissionConfirmation()) {
+      return {
+        status: 'applied_form',
+        notes: 'Verified submitted on portal.',
+        closeTab: true,
+      };
+    }
+
+    const lateLogin = detectPortalLoginGate(document);
+    if (lateLogin.isLoginGate) {
+      const ssoLate = await attemptAutomaticGoogleSsoLogin(application);
+      if (ssoLate.attempted) {
+        return { status: ssoLate.status };
+      }
+    }
+
+    const finalErrors = collectVisibleFormErrors(getActiveFormRoot(), {
+      includeHtml5Invalid: false,
+    });
+    if (finalErrors.length > 0) {
+      const errNote = `Portal form validation error: ${finalErrors[0]}`;
+      showBanner(errNote, 'red');
+      return {
+        status: 'needs_human_click',
+        notes: errNote.slice(0, 500),
+        filledCount: totalFilled,
+        attachedCount: totalAttached,
+        closeTab: false,
+      };
+    }
+
+    if (lastDisabledSubmitBtn) {
+      const btnTxt = extractCleanButtonTexts(lastDisabledSubmitBtn)[0] || 'Submit';
+      const disNote = `"${btnTxt}" button remained disabled by portal (check required verification or attachment on tab).`;
+      showBanner(disNote, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: disNote.slice(0, 500),
+        filledCount: totalFilled,
+        attachedCount: totalAttached,
+        closeTab: false,
+      };
+    }
+
+    showBanner(
+      'Could not verify an active Submit button — tab kept open & moving to next jobs.',
+      'amber'
+    );
+    return {
+      status: 'needs_human_click',
+      notes:
+        'No active Submit button or confirmation detected (portal may require login or external redirect).',
+      filledCount: totalFilled,
+      attachedCount: totalAttached,
+      closeTab: false,
+    };
+  }
+
   async function runAutonomousApplyFlow(profile, application) {
     if (window !== window.top) {
       const subHost = window.location.hostname.toLowerCase();
@@ -4845,991 +7028,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
     activeApplyRunInProgress = true;
 
     try {
-      // If worker tab navigated directly onto accounts.google.com during a redirect-based Google SSO flow, select user's Gmail automatically!
-      if (window.location.hostname.includes('accounts.google.com')) {
-        const assistRes = await handleGoogleAccountChooserAssist(profile?.email || '');
-        if (assistRes?.reason === 'human_verification_needed') {
-          return {
-            status: 'needs_human_click',
-            notes: 'Google Sign-In verification required once in Chrome — tab kept open.',
-            closeTab: false,
-          };
-        }
-        return { status: 'awaiting_google_sso' };
-      }
-
-      // Wait for SPA job details / Apply button / SmartApply step to finish hydrating in background tabs
-      await waitForPortalPageHydration(6000);
-
-      // 0. Portal HTTP 429 / Too Many Requests rate-limit shield
-      if (detectRateLimitOr429Page()) {
-        showBanner(
-          'Portal rate limit (Too Many Requests) detected — pausing this portal for today & keeping job queued for tomorrow.',
-          'amber'
-        );
-        return {
-          status: 'rate_limited_cooldown',
-          notes: 'Portal rate limit (Too Many Requests) detected — paused portal for today.',
-          closeTab: true,
-          skipServerUpdate: true,
-        };
-      }
-
-      // 0b. Strict 3-attempt bound per job on the same document URL
-      const attemptKey = `${application?.id || 'manual'}::${window.location.href.split('#')[0]}`;
-      window.__ROLEPILOT_DOC_ATTEMPTS_MAP__ = window.__ROLEPILOT_DOC_ATTEMPTS_MAP__ || {};
-      window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] =
-        (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] || 0) + 1;
-      if (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] > 3) {
-        const boundMsg =
-          'Stopped after 3 attempts on this page — kept this 1 tab open for your action & moving on.';
-        showBanner(boundMsg, 'amber');
-        return {
-          status: 'needs_human_click',
-          notes: boundMsg,
-          closeTab: false,
-        };
-      }
-
-      // 1. Already applied confirmation?
-      if (detectPositiveSubmissionConfirmation()) {
-        showBanner('Application confirmed on portal!', 'green');
-        return {
-          status: 'applied_form',
-          notes: 'Application confirmed on portal.',
-          closeTab: true,
-        };
-      }
-
-      const host = window.location.hostname.toLowerCase();
-
-      // Check closed / expired job banners on LinkedIn & Indeed
-      const earlyBodyText = (document.body?.innerText || '').slice(0, 5000).toLowerCase();
-      if (
-        earlyBodyText.includes('no longer accepting applications') ||
-        earlyBodyText.includes('this job has expired') ||
-        earlyBodyText.includes('position has been filled')
-      ) {
-        showBanner('Job is closed / no longer accepting applications — skipped cleanly.', 'amber');
-        return {
-          status: 'skipped_portal_limit',
-          notes: 'Job is closed / no longer accepting applications on portal.',
-          closeTab: true,
-        };
-      }
-
-      // 2. Embedded cross-origin ATS iframe already open on page (e.g. Indeed SmartApply or Greenhouse embed)?
-      if (findEmbeddedAtsIframe()) {
-        return { status: 'delegate_to_iframe' };
-      }
-
-      // 3. Email-only application notice or popup already visible?
-      const upfrontEmailPopup = detectRecruiterEmailPopup();
-      if (upfrontEmailPopup) {
-        return convertJobToEmailOutreach(
-          application,
-          upfrontEmailPopup.recruiterEmail,
-          upfrontEmailPopup.instructions
-        );
-      }
-
-      // 4. Upfront CAPTCHA / OTP / Portal limit check
-      const initialGate = detectCaptchaOrOtpGate();
-      if (initialGate === 'PORTAL_LIMIT') {
-        showBanner('Company portal application limit active — skipped cleanly.', 'amber');
-        return {
-          status: 'skipped_portal_limit',
-          notes: 'Company portal application limit reached.',
-          closeTab: true,
-        };
-      }
-      if (initialGate) {
-        await fillAndValidateVisibleForm(profile, application);
-        showBanner(`RolePilot paused: ${initialGate}`, 'amber');
-        return {
-          status: 'needs_human_click',
-          notes: initialGate,
-          closeTab: false,
-        };
-      }
-
-      // 5. Upfront Login Gate -> Automatically attempt "Continue with Google" / "Sign in with Google"!
-      const upfrontLogin = detectPortalLoginGate(document);
-      if (upfrontLogin.isLoginGate) {
-        const ssoAttempt = await attemptAutomaticGoogleSsoLogin(application);
-        if (ssoAttempt.attempted) {
-          return { status: ssoAttempt.status };
-        }
-        showBanner(`${upfrontLogin.reason} — sign in once in this open tab.`, 'amber');
-        return {
-          status: 'needs_human_click',
-          notes: `${upfrontLogin.reason} (no automatic Google sign-in button available).`,
-          closeTab: false,
-        };
-      }
-
-      // 6. Phase A: Click Main-Job Initial Apply Button (and smartly handle post-Apply "Apply with Resume" / "Autofill with Resume" vs "Apply Manually" popups!)
-      const waitForResumeParseSettle = async (maxMs = 7000) => {
-        await sleep(1350);
-        const start = Date.now();
-        while (Date.now() - start < maxMs) {
-          const r = getActiveFormRoot();
-          const snippet = (r.innerText || '').slice(0, 2600);
-          const isParsingBusy =
-            /\b(uploading|parsing|analyzing|extracting|reading\s+your\s+resume|processing\s+(your\s+)?resume|autofilling|please\s+wait)\b/i.test(
-              snippet
-            ) ||
-            Boolean(
-              queryOneDeep(
-                r,
-                '[aria-busy="true"], [data-automation-id*="loading" i], [class*="loading-spinner" i], [class*="progressBar" i]'
-              )
-            );
-          if (!isParsingBusy) {
-            const { nextBtn } = findFormActionButtons(r, { hasFormControls: true });
-            if (hasGenuineApplicationFormOnScreen() || nextBtn) {
-              return;
-            }
-          }
-          await sleep(450);
-        }
-      };
-
-      const executeApplyMethodChoiceAndStartForm = async (choice) => {
-        if (!choice?.el) return { handled: false };
-
-        if (choice.kind !== 'apply_with_resume') {
-          showBanner(`RolePilot clicking "${choice.label}" to start application...`, 'green');
-          await humanPause(650, 1200);
-          dispatchHumanClick(choice.el);
-          await sleep(1500);
-          if (await checkPopupTabTransferred(application)) {
-            return { handled: true, earlyStatus: 'awaiting_popup_tab' };
-          }
-          if (findEmbeddedAtsIframe()) {
-            return { handled: true, earlyStatus: 'delegate_to_iframe' };
-          }
-          return { handled: true, resumeUploaded: false };
-        }
-
-        // Priority path: "Apply with Resume" / "Autofill with Resume"
-        showBanner(
-          `RolePilot selecting "${choice.label}" & uploading Resume PDF to start application...`,
-          'green'
-        );
-
-        let directFileInp = null;
-        if (choice.el.tagName === 'LABEL') {
-          const forId = choice.el.getAttribute('for');
-          const rootNode = choice.el.getRootNode?.() || document;
-          const linked =
-            forId && typeof rootNode.getElementById === 'function'
-              ? rootNode.getElementById(forId)
-              : forId
-                ? document.getElementById(forId)
-                : null;
-          directFileInp =
-            (linked && linked.type === 'file' ? linked : null) ||
-            choice.el.querySelector('input[type="file"]:not([disabled])');
-        } else {
-          directFileInp = choice.el.querySelector?.('input[type="file"]:not([disabled])') || null;
-        }
-
-        let resumeUploadedInPopup = false;
-        if (directFileInp) {
-          const directAttach = attachResumePdfToFileInputs(
-            profile,
-            directFileInp.parentElement || document
-          );
-          resumeUploadedInPopup = directAttach.attachedCount > 0;
-        } else {
-          await humanPause(650, 1200);
-          dispatchHumanClick(choice.el);
-        }
-
-        const uploadPollStart = Date.now();
-        while (Date.now() - uploadPollStart < 5600) {
-          if (!resumeUploadedInPopup) {
-            await sleep(500);
-          }
-
-          if (await checkPopupTabTransferred(application)) {
-            return { handled: true, earlyStatus: 'awaiting_popup_tab' };
-          }
-          if (findEmbeddedAtsIframe()) {
-            return { handled: true, earlyStatus: 'delegate_to_iframe' };
-          }
-
-          if (!resumeUploadedInPopup) {
-            const activeRoot = getActiveFormRoot();
-            let upRes = attachResumePdfToFileInputs(profile, activeRoot);
-            if (upRes.attachedCount === 0 && activeRoot !== document) {
-              upRes = attachResumePdfToFileInputs(profile, document);
-            }
-            if (upRes.attachedCount > 0) {
-              resumeUploadedInPopup = true;
-            }
-          }
-
-          if (resumeUploadedInPopup) {
-            showBanner(
-              'Uploaded Resume PDF — waiting for portal to autofill & start application...',
-              'green'
-            );
-            await waitForResumeParseSettle(7000);
-
-            if (await checkPopupTabTransferred(application)) {
-              return { handled: true, earlyStatus: 'awaiting_popup_tab' };
-            }
-
-            // If still on a dedicated 1-field "Upload Your Resume" modal/step, click its "Continue" / "Next" / "Start Application" button!
-            const uploadRoot = getActiveFormRoot();
-            if (countVisibleFormInputs(uploadRoot) <= 2) {
-              const { nextBtn } = findFormActionButtons(uploadRoot, { hasFormControls: true });
-              const confirmUploadBtn =
-                nextBtn ||
-                queryAllDeep(
-                  uploadRoot,
-                  'button[data-automation-id="bottom-navigation-next-button"], button, input[type="submit"], input[type="button"], [role="button"]'
-                ).find((b) => {
-                  if (!isElementVisible(b) || isButtonDisabled(b)) return false;
-                  if (isInsideNonApplicationSection(b)) return false;
-                  const bt = extractCleanButtonTexts(b).join(' ');
-                  return /^(continue|next|next\s+step|proceed|start\s+application|begin\s+application|continue\s+to\s+application|save\s+(&|and)\s+continue|upload\s+(&|and)\s+continue|parse\s+(&|and)\s+continue|confirm\s+(&|and)\s+continue|confirm|done)$/i.test(
-                    bt
-                  );
-                });
-
-              if (confirmUploadBtn) {
-                const cLabel = (extractCleanButtonTexts(confirmUploadBtn)[0] || 'Continue').slice(
-                  0,
-                  36
-                );
-                showBanner(
-                  `Resume parsed! Clicking "${cLabel}" to open pre-filled application...`,
-                  'green'
-                );
-                await humanPause(700, 1300);
-                dispatchHumanClick(confirmUploadBtn);
-                await sleep(1600);
-                await waitForStepContentSettle(4000);
-              }
-            }
-            return { handled: true, resumeUploaded: true };
-          }
-
-          if (detectPortalLoginGate(document).isLoginGate) {
-            break;
-          }
-
-          if (hasGenuineApplicationFormOnScreen()) {
-            break;
-          }
-        }
-
-        return { handled: true, resumeUploaded: resumeUploadedInPopup };
-      };
-
-      const hasOpenModal = hasOpenApplicationModal();
-      const upfrontResumeChoice = !hasOpenModal ? findApplyMethodChoiceAction(new Set(), false) : null;
-      const dedicatedPortalTrigger =
-        !hasOpenModal && upfrontResumeChoice?.kind !== 'apply_with_resume'
-          ? findDedicatedPortalApplyButton()
-          : null;
-
-      if (
-        !hasOpenModal &&
-        (upfrontResumeChoice?.kind === 'apply_with_resume' ||
-          dedicatedPortalTrigger ||
-          !hasGenuineApplicationFormOnScreen())
-      ) {
-        let trigger =
-          (upfrontResumeChoice?.kind === 'apply_with_resume' ? upfrontResumeChoice : null) ||
-          dedicatedPortalTrigger ||
-          findInitialApplyTrigger(application);
-
-        // AI fallback when button has non-standard wording
-        if (!trigger) {
-          const aiFind = await askAiForActionOrVerification('find_action', application, document);
-          if (aiFind?.analysis?.state === 'recruiter_email_popup' && aiFind.analysis.recruiterEmail) {
-            return convertJobToEmailOutreach(
-              application,
-              aiFind.analysis.recruiterEmail,
-              aiFind.analysis.emailInstructions
-            );
-          }
-          if (
-            aiFind?.analysis?.state === 'click_action' &&
-            aiFind.analysis.targetButtonId &&
-            aiFind.buttonMap.has(aiFind.analysis.targetButtonId)
-          ) {
-            const pickedEl = aiFind.buttonMap.get(aiFind.analysis.targetButtonId);
-            const pickedText = extractCleanButtonTexts(pickedEl).join(' ');
-            trigger = {
-              el: pickedEl,
-              kind: APPLY_WITH_RESUME_ACTION_REGEX.test(pickedText)
-                ? 'apply_with_resume'
-                : 'ai_detected_apply',
-              label: (pickedText || 'Apply').slice(0, 48),
-            };
-          }
-        }
-
-        if (trigger?.el) {
-          const beforeClickUrl = window.location.href;
-
-          // Case 1: Page already has "Apply with Resume" / "Autofill with Resume" open right now!
-          if (trigger.kind === 'apply_with_resume') {
-            const directChoiceOutcome = await executeApplyMethodChoiceAndStartForm(trigger);
-            if (directChoiceOutcome?.earlyStatus) {
-              return { status: directChoiceOutcome.earlyStatus };
-            }
-          } else {
-            // Case 2: Click Main-Job Apply button, then watch for Shadow DOM Easy Apply modal, login modal, or "Apply with Resume" popup!
-            const btnLabel = (extractCleanButtonTexts(trigger.el)[0] || 'Apply').slice(0, 40);
-            showBanner(`RolePilot clicking main "${btnLabel}" button...`, 'green');
-
-            await humanPause(950, 1850);
-            dispatchHumanClick(trigger.el);
-
-            const clickedChoiceEls = new Set([trigger.el]);
-            const waitStart = Date.now();
-            while (Date.now() - waitStart < 5800) {
-              await sleep(520);
-
-              if (await checkPopupTabTransferred(application)) {
-                return { status: 'awaiting_popup_tab' };
-              }
-
-              if (window.location.href !== beforeClickUrl && !hasGenuineApplicationFormOnScreen()) {
-                await sleep(900);
-              }
-
-              if (findEmbeddedAtsIframe()) {
-                return { status: 'delegate_to_iframe' };
-              }
-
-              // If clicking Apply opened LinkedIn Easy Apply modal (including inside #interop-outlet.shadowRoot), break immediately into Phase B!
-              if (hasOpenApplicationModal()) {
-                await sleep(350);
-                break;
-              }
-
-              // Smart Post-Apply Popup Handler: ALWAYS prefers "Apply with Resume" / "Autofill with Resume" over "Apply Manually"!
-              const popupChoice = findApplyMethodChoiceAction(clickedChoiceEls, true);
-              if (popupChoice?.el) {
-                if (
-                  popupChoice.kind === 'apply_manually_fallback' &&
-                  Date.now() - waitStart < 950
-                ) {
-                  await sleep(400);
-                  const recheckChoice =
-                    findApplyMethodChoiceAction(clickedChoiceEls, true) || popupChoice;
-                  clickedChoiceEls.add(recheckChoice.el);
-                  const choiceOutcome = await executeApplyMethodChoiceAndStartForm(recheckChoice);
-                  if (choiceOutcome?.earlyStatus) {
-                    return { status: choiceOutcome.earlyStatus };
-                  }
-                  if (choiceOutcome?.resumeUploaded || hasGenuineApplicationFormOnScreen()) {
-                    break;
-                  }
-                } else {
-                  clickedChoiceEls.add(popupChoice.el);
-                  const choiceOutcome = await executeApplyMethodChoiceAndStartForm(popupChoice);
-                  if (choiceOutcome?.earlyStatus) {
-                    return { status: choiceOutcome.earlyStatus };
-                  }
-                  if (choiceOutcome?.resumeUploaded || hasGenuineApplicationFormOnScreen()) {
-                    break;
-                  }
-                }
-              }
-
-              if (
-                detectRecruiterEmailPopup() ||
-                detectPositiveSubmissionConfirmation(beforeClickUrl) ||
-                detectPortalLoginGate(document).isLoginGate ||
-                hasGenuineApplicationFormOnScreen() ||
-                (window.location.href !== beforeClickUrl && countVisibleFormInputs() >= 2)
-              ) {
-                break;
-              }
-            }
-          }
-
-          if (await checkPopupTabTransferred(application)) {
-            return { status: 'awaiting_popup_tab' };
-          }
-
-          const afterClickEmailPopup = detectRecruiterEmailPopup();
-          if (afterClickEmailPopup) {
-            return convertJobToEmailOutreach(
-              application,
-              afterClickEmailPopup.recruiterEmail,
-              afterClickEmailPopup.instructions
-            );
-          }
-
-          if (findEmbeddedAtsIframe()) {
-            return { status: 'delegate_to_iframe' };
-          }
-
-          // Re-check if clicking Apply navigated to or opened a Portal Sign-In gate -> auto-click Google SSO!
-          const postClickLogin = detectPortalLoginGate(document);
-          if (postClickLogin.isLoginGate) {
-            const ssoPostClick = await attemptAutomaticGoogleSsoLogin(application);
-            if (ssoPostClick.attempted) {
-              return { status: ssoPostClick.status };
-            }
-            showBanner('Portal account sign-in required — tab left open & moving on.', 'amber');
-            return {
-              status: 'needs_human_click',
-              notes: 'Portal account sign-in required after clicking Apply.',
-              closeTab: false,
-            };
-          }
-
-          if (host.includes('naukri.com')) {
-            if (trigger.kind === 'external_redirect') {
-              return { status: 'awaiting_popup_tab' };
-            }
-            const naukriRes = await handleNaukriChatbotFlow(profile, application);
-            if (naukriRes.done) {
-              showBanner(
-                naukriRes.notes,
-                naukriRes.status === 'applied_form' ? 'green' : 'amber'
-              );
-              return {
-                status: naukriRes.status,
-                notes: naukriRes.notes,
-                missingQuestions: naukriRes.missingQuestions,
-                closeTab: naukriRes.status === 'applied_form',
-              };
-            }
-            if (detectPositiveSubmissionConfirmation()) {
-              showBanner('Verified: applied automatically on Naukri!', 'green');
-              return {
-                status: 'applied_form',
-                notes: 'Verified applied on Naukri.',
-                closeTab: true,
-              };
-            }
-          }
-        }
-      }
-
-      // Naukri chatbot drawer if already open
-      if (host.includes('naukri.com')) {
-        const drawer = queryOneDeep(
-          document,
-          '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"]'
-        );
-        if (drawer && isElementVisible(drawer)) {
-          const naukriRes = await handleNaukriChatbotFlow(profile, application);
-          if (naukriRes.done) {
-            showBanner(naukriRes.notes, naukriRes.status === 'applied_form' ? 'green' : 'amber');
-            return {
-              status: naukriRes.status,
-              notes: naukriRes.notes,
-              missingQuestions: naukriRes.missingQuestions,
-              closeTab: naukriRes.status === 'applied_form',
-            };
-          }
-        }
-      }
-
-      // 7. Phase B: Multi-Step Wizard (Read & Fill ALL Fields -> Click Next/Review/Submit -> Detect Errors -> Repair & Retry)
-      let totalFilled = 0;
-      let totalAttached = 0;
-      let lastDisabledSubmitBtn = null;
-      let lastStepFingerprint = '';
-      let sameStepAttempts = 0;
-
-      for (let wizardStep = 0; wizardStep < 16; wizardStep += 1) {
-        await waitForStepContentSettle(3600);
-
-        if (detectRateLimitOr429Page()) {
-          showBanner(
-            'Portal rate limit (Too Many Requests) detected — pausing portal for today & keeping job queued.',
-            'amber'
-          );
-          return {
-            status: 'rate_limited_cooldown',
-            notes: 'Portal rate limit (Too Many Requests) detected — paused portal for today.',
-            closeTab: true,
-            skipServerUpdate: true,
-          };
-        }
-
-        if (await checkPopupTabTransferred(application)) {
-          return { status: 'awaiting_popup_tab' };
-        }
-
-        if (detectPositiveSubmissionConfirmation()) {
-          showBanner('Verified: application submitted!', 'green');
-          return {
-            status: 'applied_form',
-            notes: `Verified submitted (${totalFilled} fields + Resume PDF).`,
-            closeTab: true,
-          };
-        }
-
-        const emailPopupMid = detectRecruiterEmailPopup();
-        if (emailPopupMid) {
-          return convertJobToEmailOutreach(
-            application,
-            emailPopupMid.recruiterEmail,
-            emailPopupMid.instructions
-          );
-        }
-
-        const stepGate = detectCaptchaOrOtpGate();
-        if (stepGate === 'PORTAL_LIMIT') {
-          return {
-            status: 'skipped_portal_limit',
-            notes: 'Company portal application limit reached.',
-            closeTab: true,
-          };
-        }
-        if (stepGate) {
-          showBanner(`Paused for human verification: ${stepGate}`, 'amber');
-          return {
-            status: 'needs_human_click',
-            notes: stepGate,
-            closeTab: false,
-          };
-        }
-
-        // If an "Apply with Resume" / "Autofill with Resume" choice popup appeared late right as Phase B started, handle it cleanly!
-        if (wizardStep === 0 && !hasOpenApplicationModal() && !hasGenuineApplicationFormOnScreen()) {
-          const latePopupChoice = findApplyMethodChoiceAction(new Set(), true);
-          if (latePopupChoice?.el) {
-            const lateOutcome = await executeApplyMethodChoiceAndStartForm(latePopupChoice);
-            if (lateOutcome?.earlyStatus) {
-              return { status: lateOutcome.earlyStatus };
-            }
-          }
-        }
-
-        // Check if current step is a Portal Sign-In gate -> attempt automatic Google SSO before pausing!
-        const stepLoginGate = detectPortalLoginGate(getActiveFormRoot());
-        if (stepLoginGate.isLoginGate) {
-          const ssoMid = await attemptAutomaticGoogleSsoLogin(application);
-          if (ssoMid.attempted) {
-            return { status: ssoMid.status };
-          }
-          const pwdGateMsg =
-            'Portal account sign-in / registration required — kept this 1 tab open for your sign-in.';
-          showBanner(pwdGateMsg, 'amber');
-          return {
-            status: 'needs_human_click',
-            notes: pwdGateMsg,
-            closeTab: false,
-          };
-        }
-
-        // Allow async modal/step inputs up to 1.4s to finish mounting before scanning fields
-        const mountPollStart = Date.now();
-        while (
-          Date.now() - mountPollStart < 1400 &&
-          countVisibleFormInputs(getActiveFormRoot()) === 0
-        ) {
-          await sleep(280);
-        }
-
-        await preScrollFormToMountFields(getActiveFormRoot());
-
-        // Read & fill EVERY control on the visible step BEFORE searching for Next / Review / Submit buttons!
-        const stepFill = await fillAndValidateVisibleForm(profile, application);
-        totalFilled += stepFill.filledCount;
-        totalAttached = Math.max(totalAttached, stepFill.attachedCount);
-
-        const activeRootNow = getActiveFormRoot();
-        const stepHeadingNow = getActiveStepHeading(activeRootNow);
-        const currentFingerprint = `${window.location.href}|${stepHeadingNow}|${stepFill.totalControlsCount}|${Array.from(
-          stepFill.taggedFieldMap.values()
-        )
-          .slice(0, 8)
-          .map((m) => m.label)
-          .join('|')}`;
-        if (wizardStep > 0 && currentFingerprint === lastStepFingerprint) {
-          sameStepAttempts += 1;
-          if (sameStepAttempts >= 3) {
-            const stallMsg =
-              'Form step did not advance after 3 attempts — kept this 1 tab open for your action.';
-            showBanner(stallMsg, 'amber');
-            return {
-              status: 'needs_human_click',
-              notes: stallMsg,
-              filledCount: totalFilled,
-              attachedCount: totalAttached,
-              closeTab: false,
-            };
-          }
-        } else {
-          lastStepFingerprint = currentFingerprint;
-          sameStepAttempts = 1;
-        }
-
-        if (stepFill.requiredNonResumeLabel) {
-          const fileNote = `Portal requires a mandatory non-resume file upload (${stepFill.requiredNonResumeLabel}) — tab kept open.`;
-          showBanner(fileNote, 'amber');
-          return {
-            status: 'needs_human_click',
-            notes: fileNote.slice(0, 500),
-            filledCount: totalFilled,
-            attachedCount: totalAttached,
-            closeTab: false,
-          };
-        }
-
-        if (!stepFill.aiSucceeded) {
-          const msgTxt = `Gemini AI field resolver failed (${stepFill.aiError || 'check Gemini API key'}) — tab kept open.`;
-          showBanner(msgTxt, 'amber');
-          return {
-            status: 'needs_human_click',
-            notes: msgTxt.slice(0, 500),
-            filledCount: totalFilled,
-            attachedCount: totalAttached,
-            closeTab: false,
-          };
-        }
-
-        if (stepFill.missingQuestions.length > 0) {
-          const qSummary = stepFill.missingQuestions
-            .slice(0, 3)
-            .map((q) => q.question)
-            .join('; ');
-          renderMissingDetailsOverlay(application, stepFill.missingQuestions);
-          showBanner(
-            `Paused: needs personal detail (${qSummary.slice(0, 85)}) — answer once in clean card.`,
-            'amber'
-          );
-          return {
-            status: 'needs_human_click',
-            notes: `Missing personal/legal detail(s): ${qSummary}`.slice(0, 500),
-            missingQuestions: stepFill.missingQuestions,
-            filledCount: totalFilled,
-            attachedCount: totalAttached,
-            closeTab: false,
-          };
-        }
-
-        const root = getActiveFormRoot();
-        scrollFormToRevealActions(root);
-
-        const hasFormControls =
-          root !== document ||
-          hasOpenApplicationModal() ||
-          hasGenuineApplicationFormOnScreen() ||
-          stepFill.totalControlsCount > 0 ||
-          totalFilled > 0 ||
-          totalAttached > 0;
-
-        // Wait up to 5.6s for bottom action buttons (Next / Review / Submit) to finish mounting & enabling!
-        let { submitBtn, nextBtn, disabledSubmitBtn } = await waitForActionButtonsReady(5600, {
-          hasFormControls,
-        });
-        if (disabledSubmitBtn) lastDisabledSubmitBtn = disabledSubmitBtn;
-
-        // Re-check CAPTCHA/Turnstile in case it mounted above "Submit your application" during the review step!
-        const lateGate = detectCaptchaOrOtpGate();
-        if (lateGate && lateGate !== 'PORTAL_LIMIT') {
-          showBanner(`Paused for human verification: ${lateGate}`, 'amber');
-          return {
-            status: lateGate === 'PORTAL_LIMIT' ? 'skipped_portal_limit' : 'needs_human_click',
-            notes: lateGate,
-            closeTab: false,
-          };
-        }
-
-        // AI fallback for non-standard Submit / Next button labels
-        if (!submitBtn && !nextBtn) {
-          const aiBtn = await askAiForActionOrVerification('find_action', application, root);
-          if (aiBtn?.analysis?.state === 'recruiter_email_popup' && aiBtn.analysis.recruiterEmail) {
-            return convertJobToEmailOutreach(
-              application,
-              aiBtn.analysis.recruiterEmail,
-              aiBtn.analysis.emailInstructions
-            );
-          }
-          if (aiBtn?.analysis?.state === 'confirmed_submitted') {
-            showBanner('Verified: application submitted!', 'green');
-            return {
-              status: 'applied_form',
-              notes: 'Verified submitted on portal.',
-              closeTab: true,
-            };
-          }
-          if (aiBtn?.analysis?.state === 'human_gate') {
-            const gateMsg = aiBtn.analysis.humanGateReason || 'Human verification required on page';
-            showBanner(`Paused: ${gateMsg}`, 'amber');
-            return {
-              status: 'needs_human_click',
-              notes: gateMsg,
-              closeTab: false,
-            };
-          }
-          if (
-            aiBtn?.analysis?.state === 'click_action' &&
-            aiBtn.analysis.targetButtonId &&
-            aiBtn.buttonMap.has(aiBtn.analysis.targetButtonId)
-          ) {
-            const picked = aiBtn.buttonMap.get(aiBtn.analysis.targetButtonId);
-            const pickedText = extractCleanButtonTexts(picked).join(' ').toLowerCase();
-            if (
-              aiBtn.analysis.buttonIntent === 'submit' ||
-              /\b(submit|send application|finish|complete application)\b/.test(pickedText)
-            ) {
-              submitBtn = picked;
-            } else {
-              nextBtn = picked;
-            }
-          }
-        }
-
-        if (submitBtn) {
-          const beforeUrl = window.location.href;
-          const beforeInputCount = countVisibleFormInputs(root);
-          const submitLabel = (extractCleanButtonTexts(submitBtn)[0] || 'Submit').slice(0, 42);
-          showBanner(`Clicking "${submitLabel}" & verifying confirmation...`, 'green');
-          await humanPause(850, 1650);
-          dispatchHumanClick(submitBtn);
-
-          return verifySubmissionOutcome({
-            profile,
-            application,
-            submitBtn,
-            beforeUrl,
-            beforeInputCount,
-            taggedFieldMap: stepFill.taggedFieldMap,
-            totalFilled,
-            totalAttached,
-            repairAttempt: 0,
-          });
-        }
-
-        if (nextBtn) {
-          const beforeStepUrl = window.location.href;
-          const beforeHeading = getActiveStepHeading(root);
-          const beforeCtrlSig = buildQuickControlSignature(root);
-          const nextLabel = (extractCleanButtonTexts(nextBtn)[0] || 'Next').slice(0, 38);
-          showBanner(`Filled step ${wizardStep + 1} — clicking "${nextLabel}"...`, 'green');
-
-          await humanPause(750, 1450);
-          dispatchHumanClick(nextBtn);
-          await sleep(1850);
-          await waitForStepContentSettle(3600);
-
-          if (detectPositiveSubmissionConfirmation(beforeStepUrl)) {
-            showBanner('Verified: application submitted!', 'green');
-            return {
-              status: 'applied_form',
-              notes: `Verified submitted (${totalFilled} fields + Resume PDF).`,
-              filledCount: totalFilled,
-              attachedCount: totalAttached,
-              closeTab: true,
-            };
-          }
-
-          let activeTaggedMap = stepFill.taggedFieldMap;
-          let afterRoot = getActiveFormRoot();
-          let afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
-          let stepStalled =
-            window.location.href === beforeStepUrl &&
-            getActiveStepHeading(afterRoot) === beforeHeading &&
-            buildQuickControlSignature(afterRoot) === beforeCtrlSig;
-
-          // Up to 2 closed-loop repair rounds if clicking Next surfaced validation errors or failed to advance!
-          for (
-            let fixRound = 0;
-            fixRound < 2 && (afterStepErrors.length > 0 || stepStalled);
-            fixRound += 1
-          ) {
-            const stepCheck = await askAiForActionOrVerification(
-              'verify_submit',
-              application,
-              afterRoot,
-              beforeStepUrl,
-              activeTaggedMap
-            );
-
-            if (
-              Array.isArray(stepCheck?.analysis?.missingQuestions) &&
-              stepCheck.analysis.missingQuestions.length > 0
-            ) {
-              const qSummary = stepCheck.analysis.missingQuestions
-                .slice(0, 3)
-                .map((q) => q.question)
-                .join('; ');
-              renderMissingDetailsOverlay(application, stepCheck.analysis.missingQuestions);
-              showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
-              return {
-                status: 'needs_human_click',
-                notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
-                missingQuestions: stepCheck.analysis.missingQuestions,
-                filledCount: totalFilled,
-                attachedCount: totalAttached,
-                closeTab: false,
-              };
-            }
-
-            let stepFixed = false;
-            if (Array.isArray(stepCheck?.analysis?.fieldFixes)) {
-              for (const fix of stepCheck.analysis.fieldFixes) {
-                const entry = activeTaggedMap.get(fix.fieldId);
-                if (entry && (await applyTaggedControlFix(entry, fix.fixedValue))) {
-                  stepFixed = true;
-                }
-              }
-            }
-
-            // Re-scan in case clicking Next newly revealed an unanswered conditional field
-            const repairFill = await fillAndValidateVisibleForm(profile, application);
-            if (repairFill.filledCount > 0) {
-              totalFilled += repairFill.filledCount;
-              stepFixed = true;
-            }
-            if (repairFill.taggedFieldMap?.size) {
-              activeTaggedMap = repairFill.taggedFieldMap;
-            }
-            if (repairFill.missingQuestions.length > 0) {
-              const qSummary = repairFill.missingQuestions
-                .slice(0, 3)
-                .map((q) => q.question)
-                .join('; ');
-              renderMissingDetailsOverlay(application, repairFill.missingQuestions);
-              showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
-              return {
-                status: 'needs_human_click',
-                notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
-                missingQuestions: repairFill.missingQuestions,
-                filledCount: totalFilled,
-                attachedCount: totalAttached,
-                closeTab: false,
-              };
-            }
-
-            if (!stepFixed) {
-              if (afterStepErrors.length > 0) {
-                const errMsg = stepCheck?.analysis?.errorSummary || afterStepErrors[0];
-                showBanner(`Form step validation error: ${errMsg}`, 'red');
-                return {
-                  status: 'needs_human_click',
-                  notes: `Form step validation error: ${errMsg}`.slice(0, 500),
-                  filledCount: totalFilled,
-                  attachedCount: totalAttached,
-                  closeTab: false,
-                };
-              }
-              break;
-            }
-
-            scrollFormToRevealActions(getActiveFormRoot());
-            const retryActions = findFormActionButtons(getActiveFormRoot(), {
-              hasFormControls: true,
-            });
-            const retryNext = retryActions.nextBtn || nextBtn;
-            if (!retryNext || !isElementVisible(retryNext) || isButtonDisabled(retryNext)) {
-              break;
-            }
-
-            showBanner(
-              `Auto-fixed step validation error (round ${fixRound + 1}/2) — continuing...`,
-              'green'
-            );
-            await humanPause(550, 950);
-            dispatchHumanClick(retryNext);
-            await sleep(1900);
-            await waitForStepContentSettle(3600);
-
-            afterRoot = getActiveFormRoot();
-            afterStepErrors = collectVisibleFormErrors(afterRoot, { includeHtml5Invalid: true });
-            stepStalled =
-              window.location.href === beforeStepUrl &&
-              getActiveStepHeading(afterRoot) === beforeHeading &&
-              buildQuickControlSignature(afterRoot) === beforeCtrlSig;
-          }
-
-          if (afterStepErrors.length > 0 && stepStalled) {
-            const errMsg = afterStepErrors[0];
-            showBanner(`Form step validation error: ${errMsg}`, 'red');
-            return {
-              status: 'needs_human_click',
-              notes: `Form step validation error: ${errMsg}`.slice(0, 500),
-              filledCount: totalFilled,
-              attachedCount: totalAttached,
-              closeTab: false,
-            };
-          }
-
-          continue;
-        }
-
-        break;
-      }
-
-      if (await checkPopupTabTransferred(application)) {
-        return { status: 'awaiting_popup_tab' };
-      }
-
-      if (detectPositiveSubmissionConfirmation()) {
-        return {
-          status: 'applied_form',
-          notes: 'Verified submitted on portal.',
-          closeTab: true,
-        };
-      }
-
-      // Final check: did the page actually land on a login wall we can auto-solve via Google SSO?
-      const lateLogin = detectPortalLoginGate(document);
-      if (lateLogin.isLoginGate) {
-        const ssoLate = await attemptAutomaticGoogleSsoLogin(application);
-        if (ssoLate.attempted) {
-          return { status: ssoLate.status };
-        }
-      }
-
-      const finalErrors = collectVisibleFormErrors(getActiveFormRoot(), {
-        includeHtml5Invalid: false,
-      });
-      if (finalErrors.length > 0) {
-        const errNote = `Portal form validation error: ${finalErrors[0]}`;
-        showBanner(errNote, 'red');
-        return {
-          status: 'needs_human_click',
-          notes: errNote.slice(0, 500),
-          filledCount: totalFilled,
-          attachedCount: totalAttached,
-          closeTab: false,
-        };
-      }
-
-      if (lastDisabledSubmitBtn) {
-        const btnTxt = extractCleanButtonTexts(lastDisabledSubmitBtn)[0] || 'Submit';
-        const disNote = `"${btnTxt}" button remained disabled by portal (check required verification or attachment on tab).`;
-        showBanner(disNote, 'amber');
-        return {
-          status: 'needs_human_click',
-          notes: disNote.slice(0, 500),
-          filledCount: totalFilled,
-          attachedCount: totalAttached,
-          closeTab: false,
-        };
-      }
-
-      showBanner(
-        'Could not verify an active Submit button — tab kept open & moving to next jobs.',
-        'amber'
-      );
-      return {
-        status: 'needs_human_click',
-        notes:
-          'No active Submit button or confirmation detected (portal may require login or external redirect).',
-        filledCount: totalFilled,
-        attachedCount: totalAttached,
-        closeTab: false,
-      };
+      return await executeAutonomousApplySteps(profile, application, 0);
     } finally {
       activeApplyRunInProgress = false;
     }
@@ -6518,7 +7717,7 @@ if (!window.__ROLEPILOT_CONTENT_V200__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.0.0' });
+      sendResponse({ ready: true, version: '2.1.0' });
       return false;
     }
 
