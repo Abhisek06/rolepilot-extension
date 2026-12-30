@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>RP Companion</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-root">
+      <header class="header">
+        <div class="logo-row">
+          <span class="badge-logo">RP</span>
+          <div>
+            <div class="title">RP Companion v1.8.2</div>
+            <div id="status-line" class="subtitle">Connecting to web app tab...</div>
+          </div>
+        </div>
+        <button id="btn-open-dashboard" class="btn btn-sm">Dashboard ↗</button>
+      </header>
+
+      <div id="message-box" class="msg hidden"></div>
+
+      <div class="batch-box" style="margin-top: 8px">
+        <div class="section-title">Step 1: Portal Sync</div>
+        <button id="btn-autoscout-all" class="btn btn-primary" style="width: 100%; margin-top: 6px">
+          1. Auto-Sync Portals
+        </button>
+      </div>
+
+      <div class="batch-box">
+        <div class="batch-header">
+          <span class="section-title">Step 2: Queue Runner</span>
+        </div>
+        <div class="actions-grid" style="margin-top: 6px">
+          <button id="btn-start-batch" class="btn btn-dark">2. Run Queue</button>
+          <button id="btn-stop-batch" class="btn">Stop</button>
+        </div>
+        <button
+          id="btn-requeue-all"
+          class="btn btn-sm"
+          style="width: 100%; margin-top: 6px"
+        >
+          ↻ Requeue Pending (0)
+        </button>
+      </div>
+
+      <details class="batch-box" style="cursor: pointer">
+        <summary class="section-title" style="list-style: disclosure-closed">
+          Current-Tab Tools
+        </summary>
+        <div style="margin-top: 8px">
+          <div class="actions-grid">
+            <button id="btn-fill-tab" class="btn btn-sm">Fill Current Tab</button>
+            <button id="btn-scan-page" class="btn btn-sm">Scan Current List</button>
+          </div>
+          <button
+            id="btn-capture-tab"
+            class="btn btn-sm"
+            style="width: 100%; margin-top: 6px"
+          >
+            Capture Current Page
+          </button>
+        </div>
+      </details>
+
+      <div class="queue-section">
+        <div class="section-title">Pending Queue (<span id="queue-count">0</span>)</div>
+        <div id="queue-list" class="queue-list">
+          <div class="empty">Open your signed-in web app tab once in Chrome...</div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

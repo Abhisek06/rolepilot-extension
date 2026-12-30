@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "RP Companion",
+  "version": "1.8.2",
+  "description": "Browser companion extension.",
+  "permissions": ["storage", "activeTab", "scripting", "tabs", "alarms"],
+  "host_permissions": [
+    "https://*/*",
+    "http://localhost:8080/*",
+    "http://localhost:5173/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "RP Companion"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.run.app/*",
+        "https://*.cloud.run/*",
+        "http://localhost:8080/*",
+        "http://localhost:5173/*"
+      ],
+      "js": ["app_bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://boards.greenhouse.io/*",
+        "https://job-boards.greenhouse.io/*",
+        "https://jobs.lever.co/*",
+        "https://jobs.ashbyhq.com/*",
+        "https://*.myworkdayjobs.com/*",
+        "https://*.smartrecruiters.com/*",
+        "https://*.recruitee.com/*",
+        "https://*.darwinbox.in/*",
+        "https://*.sap.com/*",
+        "https://*.successfactors.com/*",
+        "https://*.successfactors.eu/*",
+        "https://www.linkedin.com/*",
+        "https://www.naukri.com/*",
+        "https://www.instahyre.com/*",
+        "https://wellfound.com/*",
+        "https://*.indeed.com/*",
+        "https://smartapply.indeed.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

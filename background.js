@@ -1,0 +1,1665 @@
+import { DEFAULT_APP_ORIGIN } from './config.js';
+
+const EXTENSION_VERSION = '1.8.2';
+const MAX_PARALLEL_PORTAL_LANES = 3;
+const MAX_JOB_APPLY_ATTEMPTS = 3;
+const DAILY_PORTAL_APPLY_CAP = 9;
+const DAILY_COMPANY_APPLY_CAP = 4;
+const PER_JOB_WATCHDOG_MS = 95000;
+
+let autoScanCancelled = false;
+let currentAutoScanTabId = null;
+
+const activeWorkers = new Map();
+const attemptedInCurrentBatch = new Set();
+const rateLimitedBucketsToday = new Set();
+const bucketNextAllowedAt = new Map();
+let dispatchTimer = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomBetween(minMs, maxMs) {
+  return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+}
+
+function computeHumanPortalCooldownMs(bucketKey = '') {
+  if (
+    bucketKey === 'indeed' ||
+    bucketKey === 'linkedin' ||
+    bucketKey === 'naukri' ||
+    bucketKey.startsWith('workday:')
+  ) {
+    return randomBetween(28000, 52000);
+  }
+  return randomBetween(18000, 34000);
+}
+
+function currentIstDateKey() {
+  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+const GENERIC_PORTAL_COMPANIES = new Set([
+  'unknown',
+  'linkedin',
+  'linkedin jobs',
+  'linkedin post',
+  'linkedin hiring post',
+  'naukri',
+  'indeed',
+  'indeed india',
+  'instahyre',
+  'wellfound',
+  'remotive',
+  'remote tech',
+  'hiring company',
+  'career page',
+  'career board',
+  'browser scan',
+  'target site',
+]);
+
+function deriveCompanyQuotaKey(job = {}) {
+  const raw = String(job.company || '').trim().toLowerCase();
+  if (!raw || GENERIC_PORTAL_COMPANIES.has(raw)) return '';
+  return raw
+    .replace(/\b(private|pvt|limited|ltd|inc|corp|corporation|technologies|technology|software|solutions|india)\b/g, '')
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 48);
+}
+
+function normalizeUrlForTabMatch(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl).trim());
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname.replace(/\/+$/, '').toLowerCase();
+    const jk = u.searchParams.get('jk') || u.searchParams.get('currentJobId') || '';
+    return jk ? `${host}${path}?id=${jk}` : `${host}${path}`;
+  } catch {
+    return String(rawUrl || '').split('#')[0].trim().toLowerCase();
+  }
+}
+
+function isRolePilotTabUrl(rawUrl, preferredOrigin = DEFAULT_APP_ORIGIN) {
+  const u = String(rawUrl || '');
+  if (!u) return false;
+  if (preferredOrigin && u.startsWith(preferredOrigin)) return true;
+  return (
+    u.includes('.cloud.run') ||
+    u.includes('.run.app') ||
+    u.startsWith('http://localhost:8080') ||
+    u.startsWith('http://localhost:5173')
+  );
+}
+
+// Group jobs by site/portal so different sites run in parallel while same site never fires concurrent tabs
+function derivePortalBucketKey(job) {
+  try {
+    const host = new URL(job.jobUrl).hostname.toLowerCase().replace(/^www\./, '');
+    if (host.includes('naukri.com')) return 'naukri';
+    if (host.includes('linkedin.com')) return 'linkedin';
+    if (host.includes('greenhouse.io')) return 'greenhouse';
+    if (host.includes('ashbyhq.com')) return 'ashby';
+    if (host.includes('lever.co')) return 'lever';
+    if (host.includes('indeed.com')) return 'indeed';
+    if (host.includes('instahyre.com')) return 'instahyre';
+    if (host.includes('wellfound.com')) return 'wellfound';
+    if (host.includes('smartrecruiters.com')) return 'smartrecruiters';
+    if (host.includes('myworkdayjobs.com')) return `workday:${host.split('.')[0]}`;
+    const parts = host.split('.');
+    const rootDomain = parts.length >= 2 ? parts.slice(-2).join('.') : host;
+    return `site:${rootDomain}`;
+  } catch {
+    return `portal:${String(job.sourcePortal || 'other').toLowerCase()}`;
+  }
+}
+
+async function getStoredState() {
+  return chrome.storage.local.get([
+    'appOrigin',
+    'userEmail',
+    'geminiApiKey',
+    'geminiKeyVerified',
+    'profile',
+    'queue',
+    'jobAttemptCounts',
+    'dailyApplyLedger',
+    'batchRunning',
+    'batchMessage',
+    'autoScanRunning',
+    'autoScanMessage',
+    'autoScanError',
+    'autoScanProgress',
+  ]);
+}
+
+async function getPublicStatusSnapshot() {
+  const state = await getStoredState();
+  const queue = state.queue || [];
+  const pendingFormCount = queue.filter((q) => q.status === 'queued_form').length;
+  const activeLanes = Array.from(activeWorkers.values()).map((w) => ({
+    bucket: w.bucketKey,
+    company: w.application?.company || '',
+    roleTitle: w.application?.roleTitle || '',
+  }));
+  return {
+    connected: true,
+    version: EXTENSION_VERSION,
+    userEmail: state.userEmail || '',
+    pendingFormCount,
+    batchRunning: Boolean(state.batchRunning),
+    batchMessage: state.batchMessage || '',
+    activeLanes,
+    activeLaneCount: activeLanes.length,
+    autoScanRunning: Boolean(state.autoScanRunning),
+    autoScanMessage: state.autoScanMessage || '',
+    autoScanError: Boolean(state.autoScanError),
+    autoScanProgress: state.autoScanProgress || null,
+  };
+}
+
+async function ensureAppBridgeReady(tabId) {
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: 'EXT_BRIDGE_PING' });
+    if (ping?.ready && ping?.version === EXTENSION_VERSION) return true;
+  } catch {
+    // inject fresh bridge
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['app_bridge.js'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function attachBridgeToOpenAppTabs() {
+  const stored = await getStoredState();
+  const preferredOrigin = stored.appOrigin || DEFAULT_APP_ORIGIN;
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id && isRolePilotTabUrl(tab.url, preferredOrigin)) {
+      await ensureAppBridgeReady(tab.id);
+    }
+  }
+}
+
+async function broadcastStatusToWebTabs() {
+  const stored = await getStoredState();
+  const preferredOrigin = stored.appOrigin || DEFAULT_APP_ORIGIN;
+  const snapshot = await getPublicStatusSnapshot();
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id && isRolePilotTabUrl(tab.url, preferredOrigin)) {
+      try {
+        await ensureAppBridgeReady(tab.id);
+        await chrome.tabs.sendMessage(tab.id, {
+          type: 'EXT_STATUS_UPDATE',
+          status: snapshot,
+        });
+      } catch {
+        // ignore closed tab
+      }
+    }
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  void chrome.storage.local.set({
+    autoScanRunning: false,
+    batchRunning: false,
+    batchMessage: '',
+  });
+  void attachBridgeToOpenAppTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void chrome.storage.local.set({
+    autoScanRunning: false,
+    batchRunning: false,
+  });
+  void attachBridgeToOpenAppTabs();
+});
+
+async function findRolePilotAuth() {
+  const stored = await getStoredState();
+  const preferredOrigin = stored.appOrigin || DEFAULT_APP_ORIGIN;
+  const tabs = await chrome.tabs.query({});
+  const candidateTabs = tabs
+    .filter((t) => isRolePilotTabUrl(t.url, preferredOrigin))
+    .sort((a, b) => {
+      const aMatch = preferredOrigin && String(a.url || '').startsWith(preferredOrigin) ? 1 : 0;
+      const bMatch = preferredOrigin && String(b.url || '').startsWith(preferredOrigin) ? 1 : 0;
+      return bMatch - aMatch;
+    });
+
+  for (const tab of candidateTabs) {
+    if (!tab.id) continue;
+    try {
+      await ensureAppBridgeReady(tab.id);
+      const resp = await chrome.tabs.sendMessage(tab.id, { type: 'EXT_REQUEST_AUTH' });
+      if (resp?.signedIn && resp.idToken) {
+        let tabOrigin = '';
+        try {
+          tabOrigin = tab.url ? new URL(tab.url).origin : '';
+        } catch {
+          tabOrigin = '';
+        }
+        const appOrigin = resp.appOrigin || tabOrigin || preferredOrigin;
+        const geminiApiKey = String(resp.geminiApiKey || '').trim();
+        const geminiKeyVerified = Boolean(resp.geminiKeyVerified && geminiApiKey);
+        await chrome.storage.local.set({
+          appOrigin,
+          userEmail: resp.email || '',
+          geminiApiKey,
+          geminiKeyVerified,
+        });
+        return {
+          idToken: resp.idToken,
+          appOrigin,
+          email: resp.email || '',
+          geminiApiKey,
+          geminiKeyVerified,
+          hasSavedProfile: Boolean(resp.hasSavedProfile),
+        };
+      }
+    } catch {
+      // try next tab
+    }
+  }
+  throw new Error(
+    'Keep your signed-in web app tab open in Chrome so the extension stays connected.'
+  );
+}
+
+async function syncQueueFromServer() {
+  const authInfo = await findRolePilotAuth();
+  if (!authInfo.geminiKeyVerified || !authInfo.geminiApiKey) {
+    throw new Error(
+      'Step 2 Required: Add & verify your free Gemini AI Key in the RolePilot web app first.'
+    );
+  }
+  const { idToken, appOrigin } = authInfo;
+  const res = await fetch(`${appOrigin}/api/extension/queue`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to sync queue');
+  }
+  if (!data.profile) {
+    throw new Error(
+      'Step 3 Required: Upload your Resume PDF and save your Hard Blockers in RolePilot first.'
+    );
+  }
+
+  const queue = data.queue || [];
+  const existingState = await getStoredState();
+  const todayKey = data.dailyApplyStats?.dateKey || currentIstDateKey();
+  if (existingState.dailyApplyLedger?.dateKey && existingState.dailyApplyLedger.dateKey !== todayKey) {
+    rateLimitedBucketsToday.clear();
+  }
+  const prevLedger =
+    existingState.dailyApplyLedger?.dateKey === todayKey
+      ? existingState.dailyApplyLedger
+      : { dateKey: todayKey, portalCounts: {}, companyCounts: {} };
+
+  const mergedPortalCounts = { ...(prevLedger.portalCounts || {}) };
+  for (const [k, v] of Object.entries(data.dailyApplyStats?.portalCounts || {})) {
+    mergedPortalCounts[k] = Math.max(Number(mergedPortalCounts[k] || 0), Number(v || 0));
+  }
+  const mergedCompanyCounts = { ...(prevLedger.companyCounts || {}) };
+  for (const [k, v] of Object.entries(data.dailyApplyStats?.companyCounts || {})) {
+    mergedCompanyCounts[k] = Math.max(Number(mergedCompanyCounts[k] || 0), Number(v || 0));
+  }
+  const dailyApplyLedger = {
+    dateKey: todayKey,
+    portalCounts: mergedPortalCounts,
+    companyCounts: mergedCompanyCounts,
+  };
+
+  await chrome.storage.local.set({
+    profile: data.profile,
+    queue,
+    dailyApplyLedger,
+    userEmail: data.userEmail || '',
+  });
+
+  const pendingCount = queue.filter((q) => q.status === 'queued_form').length;
+  await chrome.action.setBadgeText({ text: pendingCount > 0 ? String(pendingCount) : '' });
+  await chrome.action.setBadgeBackgroundColor({ color: '#126e51' });
+  await broadcastStatusToWebTabs();
+
+  return {
+    queue,
+    profile: data.profile,
+    dailyApplyLedger,
+    userEmail: data.userEmail,
+    appOrigin,
+    authInfo,
+  };
+}
+
+async function ensureContentScriptReady(tabId) {
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: 'EXT_PING' });
+    if (ping?.ready && ping?.version === EXTENSION_VERSION) return;
+  } catch {
+    // inject into custom career domain
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['content.js'],
+  });
+}
+
+async function reportApplicationStatus(
+  applicationId,
+  status,
+  notes = '',
+  missingQuestions = null
+) {
+  try {
+    const { idToken, appOrigin } = await findRolePilotAuth();
+    await fetch(`${appOrigin}/api/extension/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        applicationId,
+        status,
+        notes,
+        ...(Array.isArray(missingQuestions) ? { missingQuestions } : {}),
+      }),
+    });
+  } catch {
+    // best-effort status update
+  }
+  try {
+    await syncQueueFromServer();
+  } catch {
+    // ignore transient sync failure
+  }
+}
+
+function findWorkerByTabId(tabId) {
+  for (const worker of activeWorkers.values()) {
+    if (worker.tabId === tabId) return worker;
+  }
+  return null;
+}
+
+function findWorkerByAppId(applicationId) {
+  for (const worker of activeWorkers.values()) {
+    if (worker.application?.id === applicationId) return worker;
+  }
+  return null;
+}
+
+async function setBatchMessage(text) {
+  await chrome.storage.local.set({ batchMessage: text });
+  await broadcastStatusToWebTabs();
+}
+
+function scheduleParallelDispatch(delayMs = 300) {
+  if (dispatchTimer) clearTimeout(dispatchTimer);
+  dispatchTimer = setTimeout(() => {
+    dispatchTimer = null;
+    void fillParallelPortalLanes();
+  }, delayMs);
+}
+
+async function recordSuccessfulDailyApply(job, bucketKey) {
+  const state = await getStoredState();
+  const todayKey = currentIstDateKey();
+  const ledger =
+    state.dailyApplyLedger?.dateKey === todayKey
+      ? state.dailyApplyLedger
+      : { dateKey: todayKey, portalCounts: {}, companyCounts: {} };
+  ledger.portalCounts[bucketKey] = (ledger.portalCounts[bucketKey] || 0) + 1;
+  const cKey = deriveCompanyQuotaKey(job);
+  if (cKey) {
+    ledger.companyCounts[cKey] = (ledger.companyCounts[cKey] || 0) + 1;
+  }
+  await chrome.storage.local.set({ dailyApplyLedger: ledger });
+}
+
+async function finishWorkerAndAdvance(
+  worker,
+  { status, notes = '', missingQuestions = null, closeTab = false, skipServerUpdate = false }
+) {
+  if (!worker || worker.settled) return;
+  worker.settled = true;
+
+  if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
+  if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
+
+  activeWorkers.delete(worker.bucketKey);
+  bucketNextAllowedAt.set(
+    worker.bucketKey,
+    Date.now() + computeHumanPortalCooldownMs(worker.bucketKey)
+  );
+
+  // If portal showed HTTP 429 / "Too Many Requests", pause this portal for the rest of today & leave job queued for tomorrow!
+  if (status === 'rate_limited_cooldown') {
+    rateLimitedBucketsToday.add(worker.bucketKey);
+    if (worker.tabId) {
+      setTimeout(async () => {
+        try {
+          await chrome.tabs.remove(worker.tabId);
+        } catch {
+          // ignore
+        }
+      }, 1500);
+    }
+    await setBatchMessage(
+      `Rate-limit shield activated on ${worker.bucketKey}: paused remaining ${worker.bucketKey} applications for today (kept queued for tomorrow).`
+    );
+    scheduleParallelDispatch(randomBetween(1200, 2600));
+    return;
+  }
+
+  if (status === 'applied_form') {
+    await recordSuccessfulDailyApply(worker.application, worker.bucketKey);
+  }
+
+  if (skipServerUpdate) {
+    try {
+      await syncQueueFromServer();
+    } catch {
+      // ignore transient sync failure
+    }
+  } else if (worker.application?.id) {
+    await reportApplicationStatus(worker.application.id, status, notes, missingQuestions);
+  }
+
+  if (closeTab && worker.tabId) {
+    setTimeout(async () => {
+      try {
+        await chrome.tabs.remove(worker.tabId);
+      } catch {
+        // tab already closed
+      }
+    }, 1500);
+  }
+
+  const labelSummary =
+    status === 'applied_form'
+      ? `Verified Applied: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
+      : status === 'email_draft_ready'
+        ? `Converted to Recruiter Email Outreach: ${worker.application?.roleTitle || 'Role'} @ ${worker.application?.company || ''}`
+        : status === 'archived'
+          ? `Removed job (${worker.application?.company || ''}) — moving to next jobs`
+          : `Paused (${worker.application?.company || worker.bucketKey}): ${notes || status} — kept 1 tab open & moving on`;
+  await setBatchMessage(labelSummary);
+
+  scheduleParallelDispatch(randomBetween(900, 2200));
+}
+
+function triggerAutofillOnWorkerTab(worker) {
+  if (!worker || worker.settled || !worker.tabId) return;
+  if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
+
+  // Human-like reading pause (1.9s - 3.2s) before interacting with a newly loaded tab
+  worker.triggerTimer = setTimeout(async () => {
+    if (worker.settled) return;
+    try {
+      const latestState = await getStoredState();
+      const profile = latestState.profile;
+      if (!profile) {
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: 'Missing profile data in extension storage.',
+          closeTab: false,
+        });
+        return;
+      }
+      await ensureContentScriptReady(worker.tabId);
+      await chrome.tabs.sendMessage(worker.tabId, {
+        type: 'EXT_AUTOFILL_FORM',
+        profile,
+        application: worker.application,
+        attemptNumber: worker.attemptNumber || 1,
+        maxAttempts: MAX_JOB_APPLY_ATTEMPTS,
+        manualFillOnly: false,
+      });
+    } catch (err) {
+      // Restricted page or failed script injection — mark & move on without freezing queue
+      if (!worker.settled && worker.phaseCount >= 1) {
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: `Could not access portal tab (${
+            err instanceof Error ? err.message.slice(0, 120) : 'restricted domain'
+          }) — marked & skipped.`,
+          closeTab: false,
+        });
+      }
+    }
+  }, randomBetween(1900, 3200));
+}
+
+function readServerAttemptCount(job = {}) {
+  try {
+    const parsed = job.screeningAnswersJson ? JSON.parse(job.screeningAnswersJson) : {};
+    return Number(parsed?.autoApplyAttempts || 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function findExistingOpenTabForJobUrl(jobUrl) {
+  if (!jobUrl) return null;
+  const targetNorm = normalizeUrlForTabMatch(jobUrl);
+  if (!targetNorm) return null;
+  const activeTabIds = new Set(Array.from(activeWorkers.values()).map((w) => w.tabId).filter(Boolean));
+  const tabs = await chrome.tabs.query({});
+  for (const t of tabs) {
+    if (!t.id || !t.url || activeTabIds.has(t.id)) continue;
+    if (normalizeUrlForTabMatch(t.url) === targetNorm) {
+      return t;
+    }
+  }
+  return null;
+}
+
+async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
+  attemptedInCurrentBatch.add(job.id);
+  const state = await getStoredState();
+  const counts = { ...(state.jobAttemptCounts || {}) };
+  counts[job.id] = nextAttemptNum;
+  await chrome.storage.local.set({ jobAttemptCounts: counts });
+
+  const worker = {
+    bucketKey,
+    application: job,
+    attemptNumber: nextAttemptNum,
+    tabId: null,
+    phaseCount: 0,
+    sameUrlRetries: 0,
+    lastTriggeredUrl: '',
+    settled: false,
+    watchdogTimer: null,
+    triggerTimer: null,
+  };
+  activeWorkers.set(bucketKey, worker);
+
+  // Hard 95s watchdog so NO portal can ever block the queue (leaves 1 tab open with note)
+  worker.watchdogTimer = setTimeout(() => {
+    if (!worker.settled) {
+      void finishWorkerAndAdvance(worker, {
+        status: 'needs_human_click',
+        notes: `Timed out after 95s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+        closeTab: false,
+      });
+    }
+  }, PER_JOB_WATCHDOG_MS);
+
+  try {
+    // Reuse existing open tab for this job if present so we NEVER open duplicate tabs for the same job!
+    const existingTab = await findExistingOpenTabForJobUrl(job.jobUrl);
+    if (existingTab?.id) {
+      worker.tabId = existingTab.id;
+      worker.phaseCount = 1;
+      worker.sameUrlRetries = 1;
+      worker.lastTriggeredUrl = normalizeUrlForTabMatch(existingTab.url || job.jobUrl);
+      triggerAutofillOnWorkerTab(worker);
+      return;
+    }
+
+    const tab = await chrome.tabs.create({ url: job.jobUrl, active: false });
+    worker.tabId = tab.id || null;
+    if (!worker.tabId) {
+      await finishWorkerAndAdvance(worker, {
+        status: 'needs_human_click',
+        notes: 'Failed to open browser tab for job URL.',
+        closeTab: false,
+      });
+    }
+  } catch (err) {
+    await finishWorkerAndAdvance(worker, {
+      status: 'needs_human_click',
+      notes: `Invalid or blocked job URL: ${err instanceof Error ? err.message : String(err)}`,
+      closeTab: false,
+    });
+  }
+}
+
+async function delegateAutofillToAtsIframe(tabId, application) {
+  if (!tabId) return false;
+  try {
+    const latestState = await getStoredState();
+    const profile = latestState.profile;
+    if (!profile) return false;
+
+    const frameProbes = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => ({
+        isTop: window === window.top,
+        href: window.location.href,
+        host: window.location.hostname.toLowerCase(),
+        controlCount: document.querySelectorAll('input, textarea, select, button').length,
+      }),
+    });
+
+    const atsFrame = (frameProbes || []).find(
+      (f) =>
+        f.result &&
+        !f.result.isTop &&
+        (/(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|darwinbox)/i.test(
+          f.result.host
+        ) ||
+          f.result.controlCount >= 3)
+    );
+    if (!atsFrame || typeof atsFrame.frameId !== 'number') return false;
+
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [atsFrame.frameId] },
+      files: ['content.js'],
+    });
+
+    await chrome.tabs.sendMessage(
+      tabId,
+      {
+        type: 'EXT_AUTOFILL_FORM',
+        profile,
+        application,
+        manualFillOnly: false,
+      },
+      { frameId: atsFrame.frameId }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fillParallelPortalLanes() {
+  const state = await getStoredState();
+  if (!state.batchRunning) return;
+
+  const todayKey = currentIstDateKey();
+  const ledger =
+    state.dailyApplyLedger?.dateKey === todayKey
+      ? state.dailyApplyLedger
+      : { dateKey: todayKey, portalCounts: {}, companyCounts: {} };
+  const attemptCounts = state.jobAttemptCounts || {};
+
+  const rawCandidates = (state.queue || []).filter(
+    (j) => j.status === 'queued_form' && j.jobUrl && !attemptedInCurrentBatch.has(j.id)
+  );
+
+  let deferredForDailyCapCount = 0;
+  const eligibleQueue = [];
+
+  for (const job of rawCandidates) {
+    const bucketKey = derivePortalBucketKey(job);
+    const companyKey = deriveCompanyQuotaKey(job);
+    const priorTries = Math.max(
+      Number(attemptCounts[job.id] || 0),
+      readServerAttemptCount(job)
+    );
+
+    // 1. Strict 3-attempt bound: never retry the same job a 4th time automatically
+    if (priorTries >= MAX_JOB_APPLY_ATTEMPTS) {
+      attemptedInCurrentBatch.add(job.id);
+      await reportApplicationStatus(
+        job.id,
+        'needs_human_click',
+        `Stopped after ${MAX_JOB_APPLY_ATTEMPTS} automatic attempts — skipped (or check open tab) so queue moves forward.`
+      );
+      continue;
+    }
+
+    // 2. Daily human rate-limit shield: max 9/day per job portal (8-10) & max 4/day per company (3-5)
+    const portalToday = Number(ledger.portalCounts?.[bucketKey] || 0);
+    const companyToday = companyKey ? Number(ledger.companyCounts?.[companyKey] || 0) : 0;
+    if (
+      rateLimitedBucketsToday.has(bucketKey) ||
+      portalToday >= DAILY_PORTAL_APPLY_CAP ||
+      (companyKey && companyToday >= DAILY_COMPANY_APPLY_CAP)
+    ) {
+      deferredForDailyCapCount += 1;
+      continue;
+    }
+
+    eligibleQueue.push({ job, bucketKey, nextAttemptNum: priorTries + 1 });
+  }
+
+  if (eligibleQueue.length === 0 && activeWorkers.size === 0) {
+    const capNote =
+      deferredForDailyCapCount > 0
+        ? ` Kept ${deferredForDailyCapCount} remaining job(s) safely queued for tomorrow (human daily limits: ${DAILY_PORTAL_APPLY_CAP}/day per portal, ${DAILY_COMPANY_APPLY_CAP}/day per company).`
+        : '';
+    await chrome.storage.local.set({
+      batchRunning: false,
+      batchMessage: `Parallel Auto-Apply complete for today!${capNote}`,
+    });
+    await broadcastStatusToWebTabs();
+    return;
+  }
+
+  const now = Date.now();
+  let earliestCooldownWaitMs = null;
+  let launchedInThisTick = 0;
+
+  for (const { job, bucketKey, nextAttemptNum } of eligibleQueue) {
+    if (activeWorkers.size >= MAX_PARALLEL_PORTAL_LANES) break;
+    if (activeWorkers.has(bucketKey)) {
+      continue;
+    }
+    const nextAllowed = bucketNextAllowedAt.get(bucketKey) || 0;
+    if (now < nextAllowed) {
+      const waitMs = nextAllowed - now;
+      if (earliestCooldownWaitMs === null || waitMs < earliestCooldownWaitMs) {
+        earliestCooldownWaitMs = waitMs;
+      }
+      continue;
+    }
+
+    // Stagger parallel lane launches by 1.6s-3.0s so tabs open naturally like a human
+    if (launchedInThisTick > 0) {
+      await sleep(randomBetween(1600, 3000));
+    }
+    await launchWorkerForBucket(bucketKey, job, nextAttemptNum);
+    launchedInThisTick += 1;
+  }
+
+  const activeNames = Array.from(activeWorkers.values())
+    .map(
+      (w) =>
+        `${w.application?.company || w.bucketKey} (${w.bucketKey}, try ${w.attemptNumber || 1}/${MAX_JOB_APPLY_ATTEMPTS})`
+    )
+    .join(' • ');
+  if (activeWorkers.size > 0) {
+    await setBatchMessage(
+      `Human-paced Parallel Apply (${activeWorkers.size} site group(s), max ${DAILY_PORTAL_APPLY_CAP}/portal & ${DAILY_COMPANY_APPLY_CAP}/company/day): ${activeNames}`
+    );
+  } else if (earliestCooldownWaitMs !== null) {
+    const waitSec = Math.ceil(earliestCooldownWaitMs / 1000);
+    await setBatchMessage(
+      `Human pacing cooldown (~${waitSec}s before next application on same portal to prevent rate limits)...`
+    );
+    scheduleParallelDispatch(earliestCooldownWaitMs + 250);
+  }
+}
+
+// Track same-tab navigations across multi-step redirects while capping same-URL retries strictly at 3!
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.status !== 'complete') return;
+  const worker = findWorkerByTabId(tabId);
+  if (!worker || worker.settled) return;
+
+  const normUrl = normalizeUrlForTabMatch(tab?.url || '');
+  if (normUrl && normUrl === worker.lastTriggeredUrl) {
+    worker.sameUrlRetries = (worker.sameUrlRetries || 0) + 1;
+  } else {
+    worker.lastTriggeredUrl = normUrl;
+    worker.sameUrlRetries = 1;
+  }
+
+  worker.phaseCount += 1;
+
+  if (worker.sameUrlRetries > MAX_JOB_APPLY_ATTEMPTS || worker.phaseCount > 8) {
+    await finishWorkerAndAdvance(worker, {
+      status: 'needs_human_click',
+      notes: `Tried ${MAX_JOB_APPLY_ATTEMPTS} times on this page without completing — kept this 1 tab open for your action & moved on.`,
+      closeTab: false,
+    });
+    return;
+  }
+
+  triggerAutofillOnWorkerTab(worker);
+});
+
+// Track child popup tabs opened by LinkedIn / Indeed / Naukri external "Apply" buttons (transfer worker to the ATS tab!)
+chrome.tabs.onCreated.addListener((newTab) => {
+  if (!newTab.openerTabId || !newTab.id) return;
+  const worker = findWorkerByTabId(newTab.openerTabId);
+  if (!worker || worker.settled) return;
+  const oldTabId = worker.tabId;
+  worker.tabId = newTab.id;
+  worker.phaseCount = 0;
+  triggerAutofillOnWorkerTab(worker);
+  if (oldTabId && oldTabId !== newTab.id) {
+    setTimeout(async () => {
+      try {
+        await chrome.tabs.remove(oldTabId);
+      } catch {
+        // ignore
+      }
+    }, 1600);
+  }
+});
+
+// Never get stuck if user closes a worker tab manually
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const worker = findWorkerByTabId(tabId);
+  if (!worker || worker.settled) return;
+  worker.tabId = null;
+  void finishWorkerAndAdvance(worker, {
+    status: 'needs_human_click',
+    notes: 'Application tab closed before submit finished — skipped to next jobs.',
+    closeTab: false,
+  });
+});
+
+// Background multi-portal Auto-Scout (searches ALL comma-separated targetRoles)
+function normalizeAutoScanRoles(rawRoles, maxCount = 10) {
+  const list = Array.isArray(rawRoles)
+    ? rawRoles
+    : typeof rawRoles === 'string'
+      ? [rawRoles]
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of list) {
+    for (const part of String(entry || '').split(/[,;|]+/)) {
+      const cleaned = part.replace(/"/g, '').trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+      if (out.length >= maxCount) return out;
+    }
+  }
+  return out.length > 0 ? out : ['Software Engineer'];
+}
+
+function buildAutoScanPortalList(profile) {
+  const allRoles = normalizeAutoScanRoles(profile?.targetRoles, 10);
+  const rawLocs = Array.isArray(profile?.allowedLocations) ? profile.allowedLocations : [];
+  const nonRemoteCities = rawLocs
+    .flatMap((l) => String(l || '').split(/[,;|]+/))
+    .map((l) => l.trim())
+    .filter((l) => l && l.toLowerCase() !== 'remote');
+  const onlyRemote =
+    nonRemoteCities.length === 0 &&
+    rawLocs.some((l) => String(l || '').trim().toLowerCase() === 'remote');
+
+  const primaryCity = onlyRemote ? 'India' : (nonRemoteCities[0] || 'Bengaluru').trim();
+  const citySlug =
+    (nonRemoteCities[0] || 'bengaluru')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'bengaluru';
+  const naukriCityParam = nonRemoteCities.slice(0, 4).join(', ');
+  const linkedInRemoteParam = onlyRemote ? '&f_WT=2' : '';
+
+  const portals = [];
+
+  // 1. Dedicated per-role searches for up to the first 4 saved job titles so each title gets full page-1 depth on Naukri & LinkedIn Jobs
+  const dedicatedRoles = allRoles.slice(0, 4);
+  for (const role of dedicatedRoles) {
+    const roleSlug =
+      role
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'software-engineer';
+    const naukriParams = new URLSearchParams();
+    naukriParams.set('k', role);
+    if (naukriCityParam) naukriParams.set('l', naukriCityParam);
+
+    portals.push({
+      label: allRoles.length > 1 ? `Naukri — ${role}` : 'Naukri',
+      url: `https://www.naukri.com/${roleSlug}-jobs-in-${citySlug}?${naukriParams.toString()}`,
+    });
+
+    portals.push({
+      label: allRoles.length > 1 ? `LinkedIn Jobs — ${role}` : 'LinkedIn Jobs',
+      url: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
+        `"${role}"`
+      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800${linkedInRemoteParam}`,
+    });
+  }
+
+  // 2. If user saved 5+ comma-separated job titles, scan remaining titles via combined multi-keyword / Boolean OR pass so zero titles are dropped
+  const overflowRoles = allRoles.slice(4);
+  if (overflowRoles.length > 0) {
+    const overflowSlug =
+      overflowRoles[0]
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'software-engineer';
+    const overflowNaukriParams = new URLSearchParams();
+    overflowNaukriParams.set('k', overflowRoles.join(', '));
+    if (naukriCityParam) overflowNaukriParams.set('l', naukriCityParam);
+
+    portals.push({
+      label: `Naukri — ${overflowRoles.join(', ')}`,
+      url: `https://www.naukri.com/${overflowSlug}-jobs-in-${citySlug}?${overflowNaukriParams.toString()}`,
+    });
+
+    const overflowBooleanOr =
+      overflowRoles.length > 1
+        ? `(${overflowRoles.map((r) => `"${r}"`).join(' OR ')})`
+        : `"${overflowRoles[0]}"`;
+    portals.push({
+      label: `LinkedIn Jobs — ${overflowRoles.join(' / ')}`,
+      url: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
+        overflowBooleanOr
+      )}&location=${encodeURIComponent(primaryCity)}&f_TPR=r604800${linkedInRemoteParam}`,
+    });
+  }
+
+  // 3. LinkedIn Hiring Posts across all saved titles (chunked up to 5 titles per Boolean OR search)
+  for (let i = 0; i < allRoles.length; i += 5) {
+    const chunk = allRoles.slice(i, i + 5);
+    const orExpr =
+      chunk.length > 1 ? `(${chunk.map((r) => `"${r}"`).join(' OR ')})` : `"${chunk[0]}"`;
+    portals.push({
+      label:
+        allRoles.length > 1
+          ? `LinkedIn Hiring Posts (${chunk.join(' / ')})`
+          : 'LinkedIn Hiring Posts',
+      url: `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(
+        `"hiring" ${orExpr} "${onlyRemote ? 'remote' : primaryCity}"`
+      )}&origin=GLOBAL_SEARCH_HEADER`,
+    });
+  }
+
+  // 4. Indeed India: use a SINGLE combined Boolean OR search tab across saved titles to prevent Indeed HTTP 429 rate limits!
+  const indeedRoles = allRoles.slice(0, 6);
+  const indeedOrExpr =
+    indeedRoles.length > 1
+      ? `(${indeedRoles.map((r) => `"${r}"`).join(' OR ')})`
+      : `"${indeedRoles[0]}"`;
+  portals.push({
+    label:
+      indeedRoles.length > 1
+        ? `Indeed India (${indeedRoles.length} titles)`
+        : 'Indeed India',
+    url: `https://in.indeed.com/jobs?q=${encodeURIComponent(
+      indeedOrExpr
+    )}&l=${encodeURIComponent(onlyRemote ? 'Remote' : primaryCity)}`,
+  });
+
+  // 5. Instahyre
+  portals.push({
+    label: 'Instahyre',
+    url: 'https://www.instahyre.com/search-jobs/',
+  });
+
+  // 6. Saved Target Career Sites (non-Greenhouse/Lever/Ashby JS career portals)
+  const customUrls = Array.isArray(profile?.targetCareerUrls) ? profile.targetCareerUrls : [];
+  for (const rawUrl of customUrls.slice(0, 10)) {
+    try {
+      const u = new URL(rawUrl);
+      const h = u.hostname.toLowerCase();
+      if (
+        h.includes('boards.greenhouse.io') ||
+        h.includes('job-boards.greenhouse.io') ||
+        h.includes('jobs.lever.co') ||
+        h.includes('jobs.ashbyhq.com')
+      ) {
+        continue;
+      }
+      const cleanName = h.replace(/^(www|careers|jobs)\./, '').split('.')[0] || 'Career Site';
+      portals.push({
+        label: `Career Site (${cleanName.charAt(0).toUpperCase() + cleanName.slice(1)})`,
+        url: rawUrl,
+      });
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  return portals;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearTimeout(timer);
+      resolve();
+    };
+    const listener = (updatedId, info) => {
+      if (updatedId === tabId && info.status === 'complete') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function setAutoScanState(patch) {
+  await chrome.storage.local.set(patch);
+  await broadcastStatusToWebTabs();
+}
+
+async function runBackgroundPortalAutoScan(explicitPortals = null) {
+  const existing = await getStoredState();
+  if (existing.autoScanRunning) return;
+
+  autoScanCancelled = false;
+  let synced;
+  try {
+    synced = await syncQueueFromServer();
+  } catch (err) {
+    await setAutoScanState({
+      autoScanRunning: false,
+      autoScanError: true,
+      autoScanMessage: err instanceof Error ? err.message : String(err),
+      autoScanProgress: null,
+    });
+    throw err;
+  }
+
+  const portals =
+    Array.isArray(explicitPortals) && explicitPortals.length > 0
+      ? explicitPortals.slice(0, 28)
+      : buildAutoScanPortalList(synced.profile);
+  const roleCount = normalizeAutoScanRoles(synced.profile?.targetRoles, 10).length;
+
+  await setAutoScanState({
+    autoScanRunning: true,
+    autoScanError: false,
+    autoScanMessage: `Starting background scan across ${portals.length} portal searches (${roleCount} saved job title${roleCount === 1 ? '' : 's'})...`,
+    autoScanProgress: { current: 0, total: portals.length, totalScanned: 0, totalQueued: 0 },
+  });
+
+  let totalScanned = 0;
+  let totalQueued = 0;
+  const skippedNotes = [];
+
+  try {
+    for (let i = 0; i < portals.length; i += 1) {
+      if (autoScanCancelled) break;
+      const target = portals[i];
+
+      await setAutoScanState({
+        autoScanRunning: true,
+        autoScanError: false,
+        autoScanMessage: `Background Auto-Scan (${i + 1}/${portals.length}): opening ${target.label}...`,
+        autoScanProgress: {
+          current: i + 1,
+          total: portals.length,
+          portal: target.label,
+          totalScanned,
+          totalQueued,
+        },
+      });
+
+      let tab = null;
+      try {
+        tab = await chrome.tabs.create({ url: target.url, active: false });
+        currentAutoScanTabId = tab.id || null;
+        if (!tab.id) continue;
+
+        await waitForTabComplete(tab.id, 12000);
+        if (autoScanCancelled) break;
+        await sleep(3800);
+        if (autoScanCancelled) break;
+
+        await ensureContentScriptReady(tab.id);
+        const scrapedList = await chrome.tabs.sendMessage(tab.id, {
+          type: 'EXT_SCRAPE_JOB_LIST',
+          silent: true,
+          autoScroll: true,
+        });
+
+        try {
+          await chrome.tabs.remove(tab.id);
+        } catch {
+          // already closed
+        }
+        currentAutoScanTabId = null;
+
+        if (scrapedList?.loginRequired) {
+          skippedNotes.push(`${target.label} (sign in once in Chrome)`);
+          continue;
+        }
+        if (scrapedList?.captchaBlocked) {
+          skippedNotes.push(`${target.label} (verification wall)`);
+          continue;
+        }
+        const jobs = Array.isArray(scrapedList?.jobs) ? scrapedList.jobs : [];
+        if (jobs.length === 0) continue;
+
+        totalScanned += jobs.length;
+        await setAutoScanState({
+          autoScanMessage: `Background Auto-Scan (${i + 1}/${portals.length}): Gemini AI filtering ${jobs.length} roles from ${target.label}...`,
+          autoScanProgress: {
+            current: i + 1,
+            total: portals.length,
+            portal: target.label,
+            totalScanned,
+            totalQueued,
+          },
+        });
+
+        const freshAuth = await findRolePilotAuth();
+        const resp = await fetch(`${freshAuth.appOrigin}/api/ingest/batch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshAuth.idToken}`,
+            'X-Gemini-Api-Key': freshAuth.geminiApiKey,
+          },
+          body: JSON.stringify({
+            portal: scrapedList.portal || target.label,
+            pageUrl: scrapedList.pageUrl || target.url,
+            jobs,
+          }),
+        });
+        const data = await resp.json();
+        if (resp.ok) {
+          totalQueued += Number(data.queuedCount || 0);
+        }
+      } catch {
+        if (tab?.id) {
+          try {
+            await chrome.tabs.remove(tab.id);
+          } catch {
+            // ignore
+          }
+        }
+        currentAutoScanTabId = null;
+      }
+
+      if (!autoScanCancelled && i < portals.length - 1) {
+        await sleep(randomBetween(4500, 7200));
+      }
+    }
+
+    await syncQueueFromServer();
+    const skippedSuffix =
+      skippedNotes.length > 0 ? ` • Skipped: ${skippedNotes.join(', ')}` : '';
+    const finalMsg = autoScanCancelled
+      ? `Browser Auto-Scan stopped (${totalScanned} checked, +${totalQueued} queued).`
+      : `Browser Auto-Scan complete! Checked ${totalScanned} listings across ${portals.length} portals -> +${totalQueued} AI-verified matches added to queue.${skippedSuffix}`;
+
+    await setAutoScanState({
+      autoScanRunning: false,
+      autoScanError: false,
+      autoScanMessage: finalMsg,
+      autoScanProgress: {
+        current: portals.length,
+        total: portals.length,
+        totalScanned,
+        totalQueued,
+      },
+    });
+  } catch (err) {
+    if (currentAutoScanTabId) {
+      try {
+        await chrome.tabs.remove(currentAutoScanTabId);
+      } catch {
+        // ignore
+      }
+      currentAutoScanTabId = null;
+    }
+    await setAutoScanState({
+      autoScanRunning: false,
+      autoScanError: true,
+      autoScanMessage: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function stopAllParallelWorkers() {
+  if (dispatchTimer) {
+    clearTimeout(dispatchTimer);
+    dispatchTimer = null;
+  }
+  for (const worker of activeWorkers.values()) {
+    worker.settled = true;
+    if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
+    if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
+  }
+  activeWorkers.clear();
+  attemptedInCurrentBatch.clear();
+  await chrome.storage.local.set({
+    batchRunning: false,
+    batchMessage: 'Parallel Auto-Apply stopped.',
+  });
+  await broadcastStatusToWebTabs();
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  (async () => {
+    try {
+      if (msg?.type === 'BRIDGE_GET_STATUS') {
+        if (msg.confirmedAppOrigin && /^https?:\/\//i.test(String(msg.confirmedAppOrigin))) {
+          await chrome.storage.local.set({ appOrigin: String(msg.confirmedAppOrigin).trim() });
+        }
+        const status = await getPublicStatusSnapshot();
+        sendResponse({ ok: true, status });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_SYNC_QUEUE') {
+        const synced = await syncQueueFromServer();
+        const status = await getPublicStatusSnapshot();
+        sendResponse({ ok: true, ...synced, status });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_RESOLVE_FIELDS') {
+        const authInfo = await findRolePilotAuth();
+        const resp = await fetch(`${authInfo.appOrigin}/api/extension/resolve-fields`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authInfo.idToken}`,
+            'X-Gemini-Api-Key': authInfo.geminiApiKey,
+          },
+          body: JSON.stringify({
+            company: msg.company || '',
+            roleTitle: msg.roleTitle || '',
+            sourcePortal: msg.sourcePortal || '',
+            fields: msg.fields || [],
+          }),
+        });
+        const data = await resp.json();
+        sendResponse({
+          ok: resp.ok,
+          resolved: data.resolved || [],
+          error: data.error || '',
+        });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_ANALYZE_PAGE_STATE') {
+        const authInfo = await findRolePilotAuth();
+        const resp = await fetch(`${authInfo.appOrigin}/api/extension/analyze-page-state`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authInfo.idToken}`,
+            'X-Gemini-Api-Key': authInfo.geminiApiKey,
+          },
+          body: JSON.stringify(msg.payload || {}),
+        });
+        const data = await resp.json();
+        sendResponse({
+          ok: resp.ok,
+          analysis: resp.ok ? data : null,
+          error: data.error || '',
+        });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_CONVERT_TO_EMAIL') {
+        const authInfo = await findRolePilotAuth();
+        const resp = await fetch(`${authInfo.appOrigin}/api/extension/convert-to-email`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authInfo.idToken}`,
+            'X-Gemini-Api-Key': authInfo.geminiApiKey,
+          },
+          body: JSON.stringify(msg.payload || {}),
+        });
+        const data = await resp.json();
+        try {
+          await syncQueueFromServer();
+        } catch {
+          // ignore transient sync failure
+        }
+        sendResponse({
+          ok: resp.ok,
+          data,
+          error: data.error || '',
+        });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_SAVE_ANSWERS_AND_RETRY') {
+        const authInfo = await findRolePilotAuth();
+        const appId = msg.application?.id ? [msg.application.id] : [];
+        const resp = await fetch(`${authInfo.appOrigin}/api/extension/save-answers`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authInfo.idToken}`,
+          },
+          body: JSON.stringify({
+            answers: msg.answers || {},
+            requeueApplicationIds: appId,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Failed to save answers');
+
+        const synced = await syncQueueFromServer();
+        if (sender?.tab?.id) {
+          setTimeout(async () => {
+            try {
+              await ensureContentScriptReady(sender.tab.id);
+              await chrome.tabs.sendMessage(sender.tab.id, {
+                type: 'EXT_AUTOFILL_FORM',
+                profile: synced.profile,
+                application: msg.application || null,
+                manualFillOnly: false,
+              });
+            } catch {
+              // ignore closed tab
+            }
+          }, 300);
+        }
+        sendResponse({ ok: true, customAnswers: data.customAnswers });
+        return;
+      }
+
+      if (msg?.type === 'WEB_START_BROWSER_AUTOSCAN' || msg?.type === 'POPUP_START_AUTOSCAN') {
+        const state = await getStoredState();
+        if (state.autoScanRunning) {
+          sendResponse({ ok: true, alreadyRunning: true });
+          return;
+        }
+        await syncQueueFromServer();
+        void runBackgroundPortalAutoScan(msg?.portals || null);
+        sendResponse({ ok: true, started: true });
+        return;
+      }
+
+      if (msg?.type === 'WEB_STOP_BROWSER_AUTOSCAN' || msg?.type === 'POPUP_STOP_AUTOSCAN') {
+        autoScanCancelled = true;
+        if (currentAutoScanTabId) {
+          try {
+            await chrome.tabs.remove(currentAutoScanTabId);
+          } catch {
+            // ignore
+          }
+          currentAutoScanTabId = null;
+        }
+        await setAutoScanState({
+          autoScanRunning: false,
+          autoScanMessage: 'Browser Auto-Scan stopped.',
+        });
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_START_BATCH') {
+        await syncQueueFromServer();
+        attemptedInCurrentBatch.clear();
+        bucketNextAllowedAt.clear();
+        await chrome.storage.local.set({
+          batchRunning: true,
+          batchMessage: 'Starting Verified Parallel Auto-Apply across site groups...',
+        });
+        await broadcastStatusToWebTabs();
+        await fillParallelPortalLanes();
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_STOP_BATCH') {
+        await stopAllParallelWorkers();
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'WEB_RESET_ATTEMPTED_QUEUE') {
+        attemptedInCurrentBatch.clear();
+        bucketNextAllowedAt.clear();
+        await chrome.storage.local.set({ jobAttemptCounts: {} });
+        try {
+          await syncQueueFromServer();
+        } catch {
+          // ignore transient sync error
+        }
+        await broadcastStatusToWebTabs();
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_REQUEUE_ALL_PENDING') {
+        const authInfo = await findRolePilotAuth();
+        const resp = await fetch(`${authInfo.appOrigin}/api/applications/requeue-pending`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authInfo.idToken}`,
+          },
+          body: JSON.stringify({}),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data.error || 'Failed to requeue pending applications');
+        }
+        attemptedInCurrentBatch.clear();
+        bucketNextAllowedAt.clear();
+        await chrome.storage.local.set({ jobAttemptCounts: {} });
+        await syncQueueFromServer();
+        await broadcastStatusToWebTabs();
+        sendResponse({
+          ok: true,
+          requeuedCount: data.requeuedCount || 0,
+          duplicatesRemoved: data.duplicatesRemoved || 0,
+        });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_ARCHIVE_APPLICATION') {
+        const appId = String(msg.applicationId || '').trim();
+        if (appId) {
+          const authInfo = await findRolePilotAuth();
+          await fetch(`${authInfo.appOrigin}/api/applications/archive`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authInfo.idToken}`,
+            },
+            body: JSON.stringify({
+              applicationIds: [appId],
+              reason: 'Skipped & removed by user (not interested in mandatory question).',
+            }),
+          });
+          const worker = findWorkerByAppId(appId);
+          if (worker) {
+            await finishWorkerAndAdvance(worker, {
+              status: 'archived',
+              notes: 'Removed by user.',
+              closeTab: true,
+              skipServerUpdate: true,
+            });
+          } else {
+            await syncQueueFromServer();
+            if (sender?.tab?.id) {
+              setTimeout(async () => {
+                try {
+                  await chrome.tabs.remove(sender.tab.id);
+                } catch {
+                  // ignore
+                }
+              }, 800);
+            }
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_CHECK_POPUP_TRANSFERRED') {
+        const worker = msg.applicationId ? findWorkerByAppId(msg.applicationId) : null;
+        const transferred = Boolean(
+          worker && sender?.tab?.id && worker.tabId && worker.tabId !== sender.tab.id
+        );
+        sendResponse({ ok: true, transferred });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_DELEGATE_TO_IFRAME') {
+        const tabId = sender?.tab?.id;
+        const delegated = tabId
+          ? await delegateAutofillToAtsIframe(tabId, msg.application || null)
+          : false;
+        if (!delegated && msg.application?.id) {
+          const worker = findWorkerByAppId(msg.application.id);
+          if (worker) {
+            await finishWorkerAndAdvance(worker, {
+              status: 'needs_human_click',
+              notes: 'Embedded portal iframe could not be accessed — tab left open.',
+              closeTab: false,
+            });
+          }
+        }
+        sendResponse({ ok: true, delegated });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_REPORT_STATUS') {
+        const worker = msg.applicationId ? findWorkerByAppId(msg.applicationId) : null;
+        if (worker) {
+          // Ignore stale reports from an old launcher tab (e.g. LinkedIn) after worker moved to a child ATS popup tab!
+          if (sender?.tab?.id && worker.tabId && sender.tab.id !== worker.tabId) {
+            sendResponse({ ok: true, ignoredStaleTab: true });
+            return;
+          }
+          await finishWorkerAndAdvance(worker, {
+            status: msg.status,
+            notes: msg.notes || '',
+            missingQuestions: msg.missingQuestions || null,
+            closeTab: Boolean(msg.closeTab),
+            skipServerUpdate: Boolean(msg.skipServerUpdate),
+          });
+        } else if (msg.applicationId) {
+          if (msg.skipServerUpdate) {
+            try {
+              await syncQueueFromServer();
+            } catch {
+              // ignore
+            }
+          } else {
+            await reportApplicationStatus(
+              msg.applicationId,
+              msg.status,
+              msg.notes || '',
+              msg.missingQuestions || null
+            );
+          }
+          if (msg.closeTab && sender?.tab?.id) {
+            setTimeout(async () => {
+              try {
+                await chrome.tabs.remove(sender.tab.id);
+              } catch {
+                // ignore
+              }
+            }, 1400);
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_FILL_ACTIVE_TAB') {
+        const synced = await syncQueueFromServer();
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab?.id) throw new Error('No active tab found');
+
+        await ensureContentScriptReady(activeTab.id);
+        const matchedApp = (synced.queue || []).find((q) => {
+          try {
+            return q.jobUrl && activeTab.url && activeTab.url.includes(new URL(q.jobUrl).pathname);
+          } catch {
+            return false;
+          }
+        });
+        const result = await chrome.tabs.sendMessage(activeTab.id, {
+          type: 'EXT_AUTOFILL_FORM',
+          profile: synced.profile,
+          application: matchedApp || null,
+          manualFillOnly: false,
+        });
+        sendResponse({ ok: true, result });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_CAPTURE_CURRENT_TAB') {
+        const authInfo = await findRolePilotAuth();
+        if (!authInfo.geminiKeyVerified || !authInfo.geminiApiKey) {
+          throw new Error('Step 2 Required: Add & verify your Gemini AI Key first.');
+        }
+        const { idToken, appOrigin, geminiApiKey } = authInfo;
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab?.id) throw new Error('No active tab found');
+
+        await ensureContentScriptReady(activeTab.id);
+        const scraped = await chrome.tabs.sendMessage(activeTab.id, {
+          type: 'EXT_SCRAPE_JOB_OR_POST',
+        });
+
+        const resp = await fetch(`${appOrigin}/api/ingest/manual`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+            'X-Gemini-Api-Key': geminiApiKey,
+          },
+          body: JSON.stringify({
+            jobUrl: activeTab.url || '',
+            rawPostOrJdText: scraped?.text || '',
+            company: scraped?.company || '',
+            roleTitle: scraped?.roleTitle || '',
+            sourcePortal: scraped?.portal || 'Captured Tab',
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Capture rejected');
+        await syncQueueFromServer();
+        sendResponse({ ok: true, data });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_SCAN_PAGE_LIST') {
+        const authInfo = await findRolePilotAuth();
+        if (!authInfo.geminiKeyVerified || !authInfo.geminiApiKey) {
+          throw new Error('Step 2 Required: Add & verify your Gemini AI Key first.');
+        }
+        const { idToken, appOrigin, geminiApiKey } = authInfo;
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab?.id) throw new Error('No active tab found');
+
+        await ensureContentScriptReady(activeTab.id);
+        const scrapedList = await chrome.tabs.sendMessage(activeTab.id, {
+          type: 'EXT_SCRAPE_JOB_LIST',
+          autoScroll: true,
+        });
+        if (!scrapedList?.jobs || scrapedList.jobs.length === 0) {
+          throw new Error('No job list detected on this tab.');
+        }
+
+        const resp = await fetch(`${appOrigin}/api/ingest/batch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+            'X-Gemini-Api-Key': geminiApiKey,
+          },
+          body: JSON.stringify({
+            portal: scrapedList.portal || 'Career Portal',
+            pageUrl: scrapedList.pageUrl || activeTab.url || '',
+            jobs: scrapedList.jobs,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Page scan failed');
+        await syncQueueFromServer();
+        sendResponse({ ok: true, data });
+        return;
+      }
+
+      sendResponse({ ok: false, error: 'Unknown message type' });
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+  return true;
+});
