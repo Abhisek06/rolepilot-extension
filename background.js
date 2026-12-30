@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '1.9.0';
+const EXTENSION_VERSION = '1.9.1';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_JOB_APPLY_ATTEMPTS = 3;
 const DAILY_PORTAL_APPLY_CAP = 9;
@@ -280,11 +280,19 @@ async function syncQueueFromServer() {
   const authInfo = await findRolePilotAuth();
   if (!authInfo.geminiKeyVerified || !authInfo.geminiApiKey) {
     throw new Error(
-      'Step 2 Required: Add & verify your free Gemini AI Key in the RolePilot web app first.'
+      'Step 2 Required: Add & verify your free Gemini AI Key in the web app first.'
     );
   }
   const { idToken, appOrigin } = authInfo;
-  const res = await fetch(`${appOrigin}/api/extension/queue`, {
+  const existingState = await getStoredState();
+  const cachedResumeFile =
+    existingState.profile?.resumeBase64 && existingState.profile?.resumeFileName
+      ? String(existingState.profile.resumeFileName)
+      : '';
+  const querySuffix = cachedResumeFile
+    ? `?cachedResumeFile=${encodeURIComponent(cachedResumeFile)}`
+    : '';
+  const res = await fetch(`${appOrigin}/api/extension/queue${querySuffix}`, {
     headers: { Authorization: `Bearer ${idToken}` },
   });
   const data = await res.json();
@@ -293,12 +301,16 @@ async function syncQueueFromServer() {
   }
   if (!data.profile) {
     throw new Error(
-      'Step 3 Required: Upload your Resume PDF and save your Hard Blockers in RolePilot first.'
+      'Step 3 Required: Upload your Resume PDF and save your Hard Blockers first.'
     );
   }
 
+  const mergedProfile =
+    data.resumeUnchanged && existingState.profile?.resumeBase64
+      ? { ...data.profile, resumeBase64: existingState.profile.resumeBase64 }
+      : data.profile;
+
   const queue = data.queue || [];
-  const existingState = await getStoredState();
   const todayKey = data.dailyApplyStats?.dateKey || currentIstDateKey();
   if (existingState.dailyApplyLedger?.dateKey && existingState.dailyApplyLedger.dateKey !== todayKey) {
     rateLimitedBucketsToday.clear();
@@ -323,7 +335,7 @@ async function syncQueueFromServer() {
   };
 
   await chrome.storage.local.set({
-    profile: data.profile,
+    profile: mergedProfile,
     queue,
     dailyApplyLedger,
     userEmail: data.userEmail || '',
@@ -929,7 +941,7 @@ function buildAutoScanPortalList(profile) {
     const naukriParams = new URLSearchParams();
     naukriParams.set('k', role);
     if (naukriCityParam) naukriParams.set('l', naukriCityParam);
-    naukriParams.set('sort', 'date');
+    naukriParams.set('sort', 'f');
     naukriParams.set('jobAge', '7');
 
     portals.push({
@@ -956,7 +968,7 @@ function buildAutoScanPortalList(profile) {
     const overflowNaukriParams = new URLSearchParams();
     overflowNaukriParams.set('k', overflowRoles.join(', '));
     if (naukriCityParam) overflowNaukriParams.set('l', naukriCityParam);
-    overflowNaukriParams.set('sort', 'date');
+    overflowNaukriParams.set('sort', 'f');
     overflowNaukriParams.set('jobAge', '7');
 
     portals.push({
@@ -1131,11 +1143,31 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         if (autoScanCancelled) break;
 
         await ensureContentScriptReady(tab.id);
-        const scrapedList = await chrome.tabs.sendMessage(tab.id, {
+        let scrapedList = await chrome.tabs.sendMessage(tab.id, {
           type: 'EXT_SCRAPE_JOB_LIST',
           silent: true,
           autoScroll: true,
         });
+
+        if (scrapedList?.portalErrorPage && target.url.includes('naukri.com') && !autoScanCancelled) {
+          try {
+            const fallbackUrl = new URL(target.url);
+            fallbackUrl.searchParams.delete('sort');
+            await chrome.tabs.update(tab.id, { url: fallbackUrl.toString() });
+            await waitForTabComplete(tab.id, 12000);
+            if (!autoScanCancelled) {
+              await sleep(3600);
+              await ensureContentScriptReady(tab.id);
+              scrapedList = await chrome.tabs.sendMessage(tab.id, {
+                type: 'EXT_SCRAPE_JOB_LIST',
+                silent: true,
+                autoScroll: true,
+              });
+            }
+          } catch {
+            // ignore fallback failure
+          }
+        }
 
         try {
           await chrome.tabs.remove(tab.id);

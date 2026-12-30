@@ -1,6 +1,6 @@
-// Companion Content Script v1.9.0
-if (!window.__ROLEPILOT_CONTENT_V190__) {
-  window.__ROLEPILOT_CONTENT_V190__ = true;
+// Companion Content Script v1.9.1
+if (!window.__ROLEPILOT_CONTENT_V191__) {
+  window.__ROLEPILOT_CONTENT_V191__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -12,6 +12,81 @@ if (!window.__ROLEPILOT_CONTENT_V190__) {
   function humanPause(minMs, maxMs) {
     const wait = minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
     return sleep(wait);
+  }
+
+  function isNaukriOopsErrorPage() {
+    if (!window.location.hostname.includes('naukri.com')) return false;
+    const hasCards = Boolean(
+      document.querySelector(
+        '.srp-jobtuple-wrapper, .cust-job-tuple, article.jobTuple, [data-job-id]'
+      )
+    );
+    if (hasCards) return false;
+    const txt = (document.body?.innerText || '').slice(0, 1600);
+    return /oops!\s*something went wrong|there was an error loading the page/i.test(txt);
+  }
+
+  if (window === window.top && window.location.hostname.includes('naukri.com')) {
+    try {
+      const curUrl = new URL(window.location.href);
+      if (curUrl.searchParams.get('sort') === 'date') {
+        curUrl.searchParams.set('sort', 'f');
+        window.location.replace(curUrl.toString());
+      } else if (/-jobs/i.test(curUrl.pathname)) {
+        const checkAndRecoverNaukri = () => {
+          if (!isNaukriOopsErrorPage()) {
+            const hasCards = Boolean(
+              document.querySelector(
+                '.srp-jobtuple-wrapper, .cust-job-tuple, article.jobTuple, [data-job-id]'
+              )
+            );
+            if (hasCards) {
+              try {
+                sessionStorage.removeItem('rp_nk_err_step');
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          let step = '0';
+          try {
+            step = sessionStorage.getItem('rp_nk_err_step') || '0';
+          } catch {
+            // ignore
+          }
+          const nextUrl = new URL(window.location.href);
+          if (step === '0') {
+            try {
+              sessionStorage.setItem('rp_nk_err_step', '1');
+            } catch {
+              // ignore
+            }
+            if (nextUrl.searchParams.has('sort')) {
+              nextUrl.searchParams.delete('sort');
+              window.location.replace(nextUrl.toString());
+              return;
+            }
+            const reloadBtn = Array.from(document.querySelectorAll('button, a')).find((el) =>
+              /^reload$/i.test((el.textContent || '').trim())
+            );
+            if (reloadBtn) reloadBtn.click();
+            else window.location.reload();
+          } else if (step === '1') {
+            try {
+              sessionStorage.setItem('rp_nk_err_step', '2');
+            } catch {
+              // ignore
+            }
+            window.location.replace(`${nextUrl.origin}${nextUrl.pathname}?jobAge=7`);
+          }
+        };
+        setTimeout(checkAndRecoverNaukri, 1700);
+        setTimeout(checkAndRecoverNaukri, 3600);
+      }
+    } catch {
+      // ignore URL parse errors
+    }
   }
 
   // ============================================================================
@@ -5303,6 +5378,7 @@ if (!window.__ROLEPILOT_CONTENT_V190__) {
       ) ||
         Boolean(document.querySelector('input[type="password"]')));
     const captchaBlocked = jobs.length === 0 && Boolean(detectCaptchaOrOtpGate());
+    const portalErrorPage = jobs.length === 0 && isNaukriOopsErrorPage();
 
     return {
       portal,
@@ -5310,12 +5386,13 @@ if (!window.__ROLEPILOT_CONTENT_V190__) {
       jobs,
       loginRequired,
       captchaBlocked,
+      portalErrorPage,
     };
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '1.9.0' });
+      sendResponse({ ready: true, version: '1.9.1' });
       return false;
     }
 
