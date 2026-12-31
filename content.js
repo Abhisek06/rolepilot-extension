@@ -1,6 +1,6 @@
-// Companion Content Script v2.3.2
-if (!window.__ROLEPILOT_CONTENT_V232__) {
-  window.__ROLEPILOT_CONTENT_V232__ = true;
+// Companion Content Script v2.3.3
+if (!window.__ROLEPILOT_CONTENT_V233__) {
+  window.__ROLEPILOT_CONTENT_V233__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -547,12 +547,27 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       }
     }
 
-    const otpInputs = document.querySelectorAll(
-      'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="verification_code" i], input[id*="security-code" i], input[id*="security_code" i]'
+    const candidateOtpInputs = document.querySelectorAll(
+      'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([disabled]):not([readonly])'
     );
-    for (const inp of otpInputs) {
-      if (isElementVisible(inp)) {
+    const strictOtpAttrRegex =
+      /(^|[^a-z0-9])(otp|one[_-]?time[_-]?(pin|code|password)|verification[_-]?code|security[_-]?code|auth[_-]?code)([^a-z0-9]|$)/i;
+    const otpLabelHintRegex =
+      /\b(otp|verification\s*code|security\s*code|one[\s-]?time|6[\s-]?digit|8[\s-]?character|enter\s*(the\s*)?code|passcode)\b/i;
+
+    for (const inp of candidateOtpInputs) {
+      if (inp.getAttribute('role') === 'combobox') continue;
+      if (!isElementVisible(inp)) continue;
+      if ((inp.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') {
         return 'OTP / email verification code required on page';
+      }
+      const attrStr = `${inp.name || ''} ${inp.id || ''}`;
+      if (strictOtpAttrRegex.test(attrStr)) {
+        const hintStr = `${getCleanFieldLabel(inp)} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`;
+        const maxLen = Number(inp.getAttribute('maxlength') || 0);
+        if (otpLabelHintRegex.test(hintStr) || (maxLen >= 4 && maxLen <= 10)) {
+          return 'OTP / email verification code required on page';
+        }
       }
     }
 
@@ -1457,8 +1472,61 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     }
   }
 
+  function readComboboxCurrentDisplayValue(combo) {
+    if (!combo) return '';
+    const isNoise = (s) =>
+      !s || /^(select|choose|--|please\s+select|type\s+to\s+search|search\.\.\.|none)$/i.test(s);
+    const cleanPill = (raw) =>
+      String(raw || '')
+        .replace(/^[×✕✖]\s*/g, '')
+        .replace(/\s*[×✕✖]$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const rawVal = cleanPill(combo.value || '');
+    if (!isNoise(rawVal)) return rawVal.slice(0, 140);
+
+    let wrapper = combo.closest?.(
+      '.ant-select, .rc-select, .select__control, [class*="select-selector" i], [class*="select__control" i], [class*="select-wrapper" i], .field, .application-field, [class*="field" i]'
+    );
+    if (!wrapper) {
+      let anc = combo.parentElement;
+      for (let d = 0; d < 4 && anc && anc !== document.body; d += 1) {
+        if (anc.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2) {
+          wrapper = anc;
+        } else {
+          break;
+        }
+        anc = anc.parentElement;
+      }
+    }
+
+    if (wrapper) {
+      const pillNodes = Array.from(
+        wrapper.querySelectorAll(
+          '.ant-select-selection-item, .rc-select-selection-item, [class*="selection-item" i], .select__single-value, .select__multi-value__label, [class*="singleValue" i], [class*="single-value" i], [class*="multiValue" i], [class*="selected-value" i], [data-automation-id*="selectedItem" i]'
+        )
+      );
+      const vals = pillNodes
+        .map((n) => cleanPill(n.getAttribute?.('title') || n.textContent || ''))
+        .filter((v) => !isNoise(v));
+      if (vals.length > 0) {
+        return Array.from(new Set(vals)).join(', ').slice(0, 140);
+      }
+    }
+
+    if (combo.tagName !== 'INPUT') {
+      const txt = cleanPill(combo.innerText || combo.textContent || '');
+      if (!isNoise(txt)) return txt.slice(0, 140);
+    }
+    return '';
+  }
+
   function getTaggedControlCurrentValue(meta) {
     if (!meta) return '';
+    if (meta.kind === 'combobox' && meta.el) {
+      return readComboboxCurrentDisplayValue(meta.el);
+    }
     if (meta.kind === 'radio' && Array.isArray(meta.optionMap)) {
       const checked = meta.optionMap.find((o) => {
         if (o.radio) return Boolean(o.radio.checked);
@@ -2063,7 +2131,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
   function getVisiblePopupOptions() {
     const nodes = queryAllDeep(
       document,
-      '[role="listbox"] [role="option"], [role="option"], .basic-typeahead__selectable, [class*="basic-typeahead" i] [role="option"], [class*="typeahead-result" i], .select2-results__option, .MuiMenuItem-root, [data-automation-id="promptOption"], [id*="react-select" i][id*="-option-"], .select__option, [class*="select__option" i], ul[role="menu"] li[role="menuitem"]'
+      '[role="listbox"] [role="option"], [role="option"], .ant-select-item-option, .rc-select-item-option, [class*="select-item-option" i], [role="listbox"] li, .basic-typeahead__selectable, [class*="basic-typeahead" i] [role="option"], [class*="typeahead-result" i], .select2-results__option, .MuiMenuItem-root, [data-automation-id="promptOption"], [id*="react-select" i][id*="-option-"], .select__option, [class*="select__option" i], ul[role="menu"] li[role="menuitem"]'
     ).filter((n) => {
       if (!isElementVisible(n)) return false;
       if (n.getAttribute?.('aria-disabled') === 'true') return false;
@@ -2339,7 +2407,10 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
         (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(ctrlId) : null) ||
         document.getElementById(ctrlId);
       if (listbox) {
-        const existing = queryAllDeep(listbox, '[role="option"], li')
+        const existing = queryAllDeep(
+          listbox,
+          '[role="option"], .ant-select-item-option, .rc-select-item-option, [class*="select-item-option" i], li'
+        )
           .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
           .filter((t) => t && !/^(no\s+options|no\s+results|loading)/i.test(t));
         if (existing.length > 0) return existing.slice(0, 40);
@@ -2347,8 +2418,9 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     }
 
     const clickTarget =
-      comboEl.closest?.('.select__control, [class*="select__control" i], [role="combobox"]') ||
-      comboEl;
+      comboEl.closest?.(
+        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
+      ) || comboEl;
     dispatchHumanClick(clickTarget);
     comboEl.focus?.();
     comboEl.dispatchEvent(
@@ -2356,7 +2428,13 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     );
     await sleep(200);
 
-    const optNodes = getVisiblePopupOptions();
+    let optNodes = getVisiblePopupOptions();
+    if (optNodes.length === 0) {
+      await dispatchTrustedOrHumanClick(clickTarget, 'combobox_preview');
+      await sleep(220);
+      optNodes = getVisiblePopupOptions();
+    }
+
     const texts = Array.from(
       new Set(
         optNodes
@@ -2368,6 +2446,10 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     comboEl.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
+    clickTarget.dispatchEvent?.(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+    );
+    comboEl.blur?.();
     await sleep(60);
     return texts;
   }
@@ -2394,8 +2476,9 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       // ignore
     }
     const clickTarget =
-      comboEl.closest?.('.select__control, [class*="select__control" i], [role="combobox"]') ||
-      comboEl;
+      comboEl.closest?.(
+        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
+      ) || comboEl;
 
     await dispatchTrustedOrHumanClick(clickTarget, `combobox_open:${fieldLabel.slice(0, 30)}`);
     comboEl.focus?.();
@@ -2405,28 +2488,56 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     await sleep(220);
 
     let optNodes = getVisiblePopupOptions();
-    const candidateTargets = expandTargetWithCitySynonyms(targetValue);
     const combinedDesc = `${fieldLabel} ${getFieldDescriptor(comboEl)}`;
 
-    let pickNode = null;
-    for (const cand of candidateTargets) {
-      pickNode = findBestPopupOptionMatch(optNodes, cand, '');
-      if (pickNode) break;
-      if (comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
-        await typeIntoComboboxInput(comboEl, cand);
-        await sleep(360);
-        optNodes = getVisiblePopupOptions();
-        pickNode = findBestPopupOptionMatch(optNodes, cand, '');
+    // 1. Check already-opened options FIRST before typing (prevents multi-city strings like "Bengaluru, Remote" from filtering out "Bangalore, Karnataka, India"!)
+    let pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
+
+    if (!pickNode) {
+      const rawCandidates = expandTargetWithCitySynonyms(targetValue);
+      const searchTokens = [];
+      const seenTokens = new Set();
+      const pushToken = (tok) => {
+        const clean = String(tok || '').trim();
+        if (!clean || seenTokens.has(clean.toLowerCase())) return;
+        seenTokens.add(clean.toLowerCase());
+        searchTokens.push(clean);
+      };
+      for (const c of rawCandidates) {
+        if (!String(c).includes(',')) {
+          pushToken(c);
+        }
+      }
+      for (const c of rawCandidates) {
+        if (String(c).includes(',')) {
+          for (const part of String(c).split(',')) {
+            pushToken(part);
+          }
+        }
+      }
+
+      for (const tok of searchTokens) {
+        pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
         if (pickNode) break;
+        if (comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
+          await typeIntoComboboxInput(comboEl, '');
+          await typeIntoComboboxInput(comboEl, tok);
+          await sleep(340);
+          optNodes = getVisiblePopupOptions();
+          pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
+          if (pickNode) break;
+        }
       }
     }
 
+    // 2. University / College "Other" fallback
     if (!pickNode && isUniversityOrCollegeField(combinedDesc)) {
       pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
       if (!pickNode && comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
         for (const fallbackTerm of ['Other', 'Not Listed', 'Others']) {
+          await typeIntoComboboxInput(comboEl, '');
           await typeIntoComboboxInput(comboEl, fallbackTerm);
-          await sleep(360);
+          await sleep(340);
           optNodes = getVisiblePopupOptions();
           pickNode = findBestPopupOptionMatch(optNodes, fallbackTerm, combinedDesc);
           if (pickNode) break;
@@ -2434,9 +2545,61 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       }
     }
 
+    // 3. Job Application Location(s) fallback (e.g. Microsoft Eightfold "Where would you like to apply for ...")
+    if (
+      !pickNode &&
+      /\b(where\s+would\s+you\s+like\s+to\s+apply|application\s+locations?|select\s+locations?)\b/i.test(
+        combinedDesc
+      )
+    ) {
+      if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
+        await typeIntoComboboxInput(comboEl, '');
+        await sleep(220);
+      }
+      optNodes = getVisiblePopupOptions();
+      if (optNodes.length === 0) {
+        await dispatchTrustedOrHumanClick(clickTarget, `combobox_reopen_loc:${fieldLabel.slice(0, 24)}`);
+        await sleep(220);
+        optNodes = getVisiblePopupOptions();
+      }
+      pickNode =
+        optNodes.find((n) =>
+          /\b(bengaluru|bangalore|remote|hyderabad|pune|mumbai|delhi|noida|gurgaon|gurugram|chennai|india)\b/i.test(
+            n.textContent || ''
+          )
+        ) ||
+        optNodes[0] ||
+        null;
+    }
+
+    // 4. Saved Resume Selector dropdown fallback (e.g. "Upload your resume" / "Select resume" combobox)
+    if (
+      !pickNode &&
+      /\b(upload\s+your\s+resume|select\s+(a\s+)?resume|choose\s+(a\s+)?resume)\b/i.test(combinedDesc)
+    ) {
+      if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
+        await typeIntoComboboxInput(comboEl, '');
+        await sleep(200);
+      }
+      optNodes = getVisiblePopupOptions();
+      pickNode =
+        optNodes.find((n) => /\.(pdf|docx?|rtf)\b/i.test(n.textContent || '')) ||
+        optNodes[0] ||
+        null;
+    }
+
     if (pickNode) {
       await dispatchTrustedOrHumanClick(pickNode, `combobox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
+      // Close multi-select / Eightfold Octuple dropdown popup cleanly so it doesn't stay open over fields below
+      comboEl.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+      );
+      clickTarget.dispatchEvent?.(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
+      );
+      comboEl.blur?.();
+      await sleep(60);
       return true;
     }
 
@@ -2446,6 +2609,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     comboEl.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
+    comboEl.blur?.();
     return false;
   }
 
@@ -2453,6 +2617,9 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     if (!el) return '';
     const localRoot = queryRootForElement(el);
     const candidates = [];
+    const isPlaceholderNoise = (txt) =>
+      /^(select|choose|--|please\s+select|type\s+to\s+search|search\.\.\.)$/i.test(txt);
+
     if (el.id) {
       try {
         const sel = `label[for="${CSS.escape(el.id)}"]`;
@@ -2476,16 +2643,16 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       if (refText.trim()) candidates.push(refText);
     }
     const ariaLbl = el.getAttribute?.('aria-label');
-    if (ariaLbl) candidates.push(ariaLbl);
+    if (ariaLbl && !isPlaceholderNoise(ariaLbl.trim())) candidates.push(ariaLbl);
     const parentLabel = el.closest?.('label');
     if (parentLabel?.textContent && el.type !== 'radio') candidates.push(parentLabel.textContent);
 
     const container = el.closest?.(
-      '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [data-qa], [data-automation-id*="formField"], .fb-dash-form-element, [class*="field"], [class*="question"]'
+      '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [data-qa], [data-automation-id*="formField"], .fb-dash-form-element, [class*="field" i], [class*="question" i], [class*="form-item" i]'
     );
     if (container) {
       const heading = container.querySelector(
-        'legend, label:not([for]), .label, .application-label, [class*="label"], [class*="question-title" i], [class*="prompt" i], p'
+        'legend, label:not([for]), .label, .application-label, [class*="label" i], [class*="question-title" i], [class*="prompt" i], p'
       );
       if (heading?.textContent) candidates.push(heading.textContent);
       if (el.type !== 'radio') {
@@ -2493,12 +2660,35 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
         if (firstLabel?.textContent) candidates.push(firstLabel.textContent);
       }
     }
-    if (el.placeholder) candidates.push(el.placeholder);
+
+    // CSS-Module / Eightfold Octuple ancestor walk when classes are hashed and don't contain "field"
+    let anc = el.parentElement;
+    for (let depth = 0; depth < 6 && anc && anc !== document.body; depth += 1) {
+      const ctrlCount = anc.querySelectorAll(
+        'input:not([type="hidden"]), select, textarea'
+      ).length;
+      if (ctrlCount > 2) break;
+      const lblNode = anc.querySelector(
+        'legend, label, [class*="label" i], [class*="title" i], [class*="question" i], p'
+      );
+      if (lblNode?.textContent) {
+        const t = lblNode.textContent.replace(/\s+/g, ' ').trim();
+        if (t.length >= 2 && !isPlaceholderNoise(t)) {
+          candidates.push(t);
+          break;
+        }
+      }
+      anc = anc.parentElement;
+    }
+
+    if (el.placeholder && !isPlaceholderNoise(el.placeholder.trim())) {
+      candidates.push(el.placeholder);
+    }
     if (el.name) candidates.push(el.name.replace(/[_-]+/g, ' '));
 
     for (const raw of candidates) {
       const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
-      if (cleaned.length >= 2) return cleaned.slice(0, 240);
+      if (cleaned.length >= 2 && !isPlaceholderNoise(cleaned)) return cleaned.slice(0, 260);
     }
     return '';
   }
@@ -2525,21 +2715,48 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     const box =
       container ||
       el?.closest(
-        '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [class*="field"], [class*="question"]'
+        '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [class*="field" i], [class*="question" i], [class*="form-item" i]'
       );
     if (box) {
       if (
         box.getAttribute('aria-required') === 'true' ||
         box.querySelector(
-          '[required], [aria-required="true"], .required, .asterisk, [aria-label*="required" i], [class*="required" i]'
+          '[required], [aria-required="true"], .required, .asterisk, [aria-label*="required" i], [class*="required" i], [class*="asterisk" i]'
         )
       ) {
         return true;
       }
-      const lbl = box.querySelector('legend, label, [class*="label"]');
+      const lbl = box.querySelector('legend, label, [class*="label" i]');
       if (lbl?.textContent?.includes('*') || /\brequired\b/i.test(lbl?.textContent || '')) {
         return true;
       }
+    }
+
+    // CSS-Module / Eightfold Octuple ancestor walk (where wrapper classes are hashed and sibling <label> holds the '*')
+    let anc = el?.parentElement;
+    for (let depth = 0; depth < 6 && anc && anc !== document.body; depth += 1) {
+      const ctrlCount = anc.querySelectorAll(
+        'input:not([type="hidden"]), select, textarea'
+      ).length;
+      if (ctrlCount > 2) break;
+      if (
+        anc.getAttribute('aria-required') === 'true' ||
+        anc.querySelector(
+          '[required], [aria-required="true"], .required, .asterisk, [aria-label*="required" i], [class*="required" i], [class*="asterisk" i]'
+        )
+      ) {
+        return true;
+      }
+      const ancLbl = anc.querySelector(
+        'legend, label, [class*="label" i], [class*="title" i], [class*="question" i], p'
+      );
+      if (
+        ancLbl?.textContent?.includes('*') ||
+        /\brequired\b/i.test(ancLbl?.textContent || '')
+      ) {
+        return true;
+      }
+      anc = anc.parentElement;
     }
     return false;
   }
@@ -3975,9 +4192,12 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     };
   }
 
-  async function fillAndValidateVisibleForm(profile, application) {
+  async function fillAndValidateVisibleForm(profile, application, passDepth = 0) {
     const root = getActiveFormRoot();
-    const { attachedCount, requiredNonResumeLabel } = attachResumePdfToFileInputs(profile, root);
+    const { attachedCount, requiredNonResumeLabel } =
+      passDepth === 0
+        ? attachResumePdfToFileInputs(profile, root)
+        : { attachedCount: 0, requiredNonResumeLabel: '' };
     let filledCount = 0;
     let changedDropdownOrRadio = false;
     const hostLower = window.location.hostname.toLowerCase();
@@ -4002,7 +4222,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     let fieldSeq = 0;
 
     // ------------------------------------------------------------------------
-    // A. Custom Comboboxes / React-Select Dropdowns (Greenhouse, Ashby, Lever, Workday, LinkedIn)
+    // A. Custom Comboboxes / React-Select / Eightfold Octuple / AntD Dropdowns
     // ------------------------------------------------------------------------
     const comboboxEls = queryAllDeep(
       root,
@@ -4010,7 +4230,10 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
     ).filter(
       (el) =>
         !isNonApplicationChromeControl(el) &&
-        (isElementVisible(el) || isElementVisible(el.closest?.('.select__control, [class*="select" i]')))
+        (isElementVisible(el) ||
+          isElementVisible(
+            el.closest?.('.ant-select, .rc-select, .select__control, [class*="select" i]')
+          ))
     );
 
     for (const combo of comboboxEls) {
@@ -4019,28 +4242,16 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
         handledElements.add(innerInput);
       }
 
-      const selectBox = combo.closest?.(
-        '.select__control, [class*="select__control" i], .field, .application-field, [class*="field" i]'
-      );
-      const singleValNode = selectBox?.querySelector(
-        '.select__single-value, [class*="singleValue" i], [class*="single-value" i], [data-automation-id*="selectedItem" i]'
-      );
-      const existingComboVal = (
-        singleValNode?.textContent ||
-        (combo.tagName === 'INPUT' ? combo.value : '') ||
-        ''
-      )
-        .replace(/\s+/g, ' ')
-        .trim();
+      const existingComboVal = readComboboxCurrentDisplayValue(combo);
 
       fieldSeq += 1;
       const fieldId = `combo_${fieldSeq}`;
       const label = getCleanFieldLabel(combo) || fieldId;
-      const required = isFieldRequired(combo, selectBox);
+      const required = isFieldRequired(combo);
 
       if (
         existingComboVal &&
-        !/^(select|choose|--|please select|type to search)/i.test(existingComboVal)
+        !/^(select|choose|--|please\s+select|type\s+to\s+search)$/i.test(existingComboVal)
       ) {
         taggedFieldMap.set(fieldId, {
           el: combo,
@@ -4061,7 +4272,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
         continue;
       }
 
-      const options = comboboxEls.length <= 14 ? await readComboboxOptionsPreview(combo) : [];
+      const options = comboboxEls.length <= 40 ? await readComboboxOptionsPreview(combo) : [];
       taggedFieldMap.set(fieldId, {
         el: combo,
         kind: 'combobox',
@@ -4159,7 +4370,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
         continue;
       }
 
-      const options = listboxTriggers.length <= 14 ? await readListboxButtonOptions(lbEl) : [];
+      const options = listboxTriggers.length <= 40 ? await readListboxButtonOptions(lbEl) : [];
       taggedFieldMap.set(fieldId, {
         el: lbEl,
         kind: 'listbox_button',
@@ -4734,47 +4945,87 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       await applyAiDecisionsToItems(unresolvedItems);
     }
 
-    // E2. Quick follow-up pass if selecting "Other" (e.g. University -> "Other") or a radio option dynamically revealed a conditional input on the same step!
-    if (aiSucceeded && changedDropdownOrRadio) {
-      await sleep(340);
-      const newlyRevealedControls = queryAllDeep(
-        root,
-        'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select'
-      ).filter(
-        (el) =>
-          !handledElements.has(el) &&
-          !el.disabled &&
-          !el.readOnly &&
-          !isNonApplicationChromeControl(el) &&
-          (el.tagName === 'SELECT' ? isControlOrLabelVisible(el) : isElementVisible(el)) &&
-          !String(el.value || '').trim()
-      );
-      if (newlyRevealedControls.length > 0 && newlyRevealedControls.length <= 6) {
-        const conditionalUnresolved = [];
-        for (const el of newlyRevealedControls) {
-          handledElements.add(el);
-          fieldSeq += 1;
-          const fieldId = `cond_${fieldSeq}`;
-          const label = getCleanFieldLabel(el) || el.name || fieldId;
-          const required = isFieldRequired(el);
-          const kind =
-            el.tagName === 'SELECT'
-              ? 'select'
-              : el.tagName === 'TEXTAREA'
-                ? 'textarea'
-                : el.type || 'text';
-          const options =
-            el.tagName === 'SELECT'
-              ? Array.from(el.options || [])
-                  .map((o) => o.text.trim())
-                  .filter((t) => t && !/^(select|choose|--|please select|none)$/i.test(t))
-              : [];
-          taggedFieldMap.set(fieldId, { el, kind, label, required, options });
-          const item = { fieldId, kind, label, required, options, el };
-          unresolvedItems.push(item);
-          conditionalUnresolved.push(item);
+    // E2. Follow-up pass when selecting a dropdown/radio (e.g. Microsoft "Application location(s)" or University -> "Other") dynamically reveals conditional comboboxes, radios, checkboxes, or inputs!
+    if (aiSucceeded && changedDropdownOrRadio && passDepth < 2) {
+      await sleep(1050);
+      const hasNewlyMountedControls =
+        queryAllDeep(
+          root,
+          'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"]), button[aria-haspopup="listbox"]:not([disabled]), [role="button"][aria-haspopup="listbox"]:not([aria-disabled="true"]), input:not([type="hidden"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [role="radiogroup"], [role="checkbox"]:not([aria-disabled="true"])'
+        ).some(
+          (el) =>
+            !handledElements.has(el) &&
+            !isNonApplicationChromeControl(el) &&
+            (isElementVisible(el) ||
+              isControlOrLabelVisible(el) ||
+              isElementVisible(
+                el.closest?.(
+                  '.ant-select, .rc-select, .select__control, [class*="select" i]'
+                )
+              ))
+        );
+
+      if (hasNewlyMountedControls) {
+        const subPass = await fillAndValidateVisibleForm(profile, application, passDepth + 1);
+        filledCount += subPass.filledCount;
+        if (!subPass.aiSucceeded) {
+          aiSucceeded = false;
+          aiError = subPass.aiError || aiError;
         }
-        await applyAiDecisionsToItems(conditionalUnresolved);
+        if (subPass.taggedFieldMap?.size) {
+          let subIdx = 0;
+          for (const [, meta] of subPass.taggedFieldMap.entries()) {
+            subIdx += 1;
+            taggedFieldMap.set(`sub${passDepth + 1}_${subIdx}`, meta);
+          }
+        }
+        const subMissing = Array.isArray(subPass.missingQuestions) ? subPass.missingQuestions : [];
+        const missingQuestions = [];
+        const seenMissingLabels = new Set();
+        for (const item of unresolvedItems) {
+          if (item.filled || !item.required) continue;
+          if (item.groupBox) {
+            const anyGroupChecked = queryAllDeep(
+              item.groupBox,
+              'input[type="checkbox"], [role="checkbox"]'
+            ).some((c) =>
+              c.tagName === 'INPUT' ? Boolean(c.checked) : c.getAttribute('aria-checked') === 'true'
+            );
+            if (anyGroupChecked) continue;
+          }
+          const rawQ = item.groupQuestion || item.label;
+          const cleanQ = rawQ.replace(/\s*\*\s*$/, '').trim();
+          if (!cleanQ || seenMissingLabels.has(cleanQ.toLowerCase())) continue;
+          seenMissingLabels.add(cleanQ.toLowerCase());
+          missingQuestions.push({
+            question: cleanQ,
+            fieldType: item.options?.length > 0 && !item.groupQuestion ? 'select' : item.kind,
+            options: item.groupQuestion ? [] : item.options || [],
+          });
+        }
+        for (const mq of subMissing) {
+          const cleanQ = String(mq.question || '').replace(/\s*\*\s*$/, '').trim();
+          if (!cleanQ || seenMissingLabels.has(cleanQ.toLowerCase())) continue;
+          seenMissingLabels.add(cleanQ.toLowerCase());
+          missingQuestions.push(mq);
+        }
+
+        recordFlightEvent('form_fill', 'conditional_followup_pass', {
+          passDepth: passDepth + 1,
+          filledNow: filledCount,
+          missingCount: missingQuestions.length,
+        });
+
+        return {
+          filledCount,
+          attachedCount: attachedCount + (subPass.attachedCount || 0),
+          requiredNonResumeLabel: requiredNonResumeLabel || subPass.requiredNonResumeLabel,
+          missingQuestions,
+          aiSucceeded,
+          aiError,
+          taggedFieldMap,
+          totalControlsCount: taggedFieldMap.size,
+        };
       }
     }
 
@@ -7490,6 +7741,77 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
       }
 
       if (submitBtn) {
+        // Pre-Submit Guard: Check if scrolling to reveal Submit mounted new controls or if any required field is still empty
+        let activeSubmitMap = stepFill.taggedFieldMap;
+        const hasEmptyRequiredBeforeSubmit = Array.from(activeSubmitMap?.values?.() || []).some(
+          (m) => {
+            if (!m?.required) return false;
+            const v = getTaggedControlCurrentValue(m);
+            if (m.kind === 'checkbox') return v !== 'true';
+            return !v || /^(select|choose|--|please\s+select|none)$/i.test(v.trim());
+          }
+        );
+        if (
+          hasEmptyRequiredBeforeSubmit ||
+          countVisibleFormInputs(root) > stepFill.totalControlsCount
+        ) {
+          const preSubmitFill = await fillAndValidateVisibleForm(profile, application);
+          totalFilled += preSubmitFill.filledCount;
+          totalAttached += preSubmitFill.attachedCount;
+          if (preSubmitFill.taggedFieldMap?.size) {
+            activeSubmitMap = preSubmitFill.taggedFieldMap;
+          }
+          if (preSubmitFill.missingQuestions.length > 0) {
+            const qSummary = preSubmitFill.missingQuestions
+              .slice(0, 3)
+              .map((q) => q.question)
+              .join('; ');
+            renderMissingDetailsOverlay(application, preSubmitFill.missingQuestions);
+            showBanner(
+              `Paused before Submit: required field(s) need input (${qSummary.slice(0, 85)})`,
+              'amber'
+            );
+            return {
+              status: 'needs_human_click',
+              notes: `Missing required field(s) before Submit: ${qSummary}`.slice(0, 500),
+              missingQuestions: preSubmitFill.missingQuestions,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+          const stillEmptyReq = Array.from(activeSubmitMap?.values?.() || []).filter((m) => {
+            if (!m?.required) return false;
+            const v = getTaggedControlCurrentValue(m);
+            if (m.kind === 'checkbox') return v !== 'true';
+            return !v || /^(select|choose|--|please\s+select|none)$/i.test(v.trim());
+          });
+          if (stillEmptyReq.length > 0) {
+            const synthMissing = stillEmptyReq.slice(0, 6).map((m) => ({
+              question: String(m.label || 'Required field').replace(/\s*\*\s*$/, '').trim(),
+              fieldType: Array.isArray(m.options) && m.options.length > 0 ? 'select' : m.kind || 'text',
+              options: Array.isArray(m.options) ? m.options : [],
+            }));
+            const qSummary = synthMissing
+              .slice(0, 3)
+              .map((q) => q.question)
+              .join('; ');
+            renderMissingDetailsOverlay(application, synthMissing);
+            showBanner(
+              `Paused before Submit: required field(s) still empty (${qSummary.slice(0, 85)})`,
+              'amber'
+            );
+            return {
+              status: 'needs_human_click',
+              notes: `Required field(s) still empty before Submit: ${qSummary}`.slice(0, 500),
+              missingQuestions: synthMissing,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+        }
+
         const beforeUrl = window.location.href;
         const beforeInputCount = countVisibleFormInputs(root);
         const submitLabel = (extractCleanButtonTexts(submitBtn)[0] || 'Submit').slice(0, 42);
@@ -7509,7 +7831,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
           submitBtn,
           beforeUrl,
           beforeInputCount,
-          taggedFieldMap: stepFill.taggedFieldMap,
+          taggedFieldMap: activeSubmitMap,
           totalFilled,
           totalAttached,
           repairAttempt: 0,
@@ -8544,7 +8866,7 @@ if (!window.__ROLEPILOT_CONTENT_V232__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.3.2' });
+      sendResponse({ ready: true, version: '2.3.3' });
       return false;
     }
 
