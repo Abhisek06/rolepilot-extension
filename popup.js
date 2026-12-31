@@ -214,4 +214,17 @@ document.getElementById('btn-capture-tab').addEventListener('click', async () =>
   );
 });
 
+const btnCaptureDiag = document.getElementById('btn-capture-diagnostics');
+if (btnCaptureDiag) {
+  btnCaptureDiag.addEventListener('click', async () => {
+    showMessage('Capturing DOM snapshot, iframe tree & screenshot of active tab...');
+    const resp = await chrome.runtime.sendMessage({ type: 'POPUP_CAPTURE_TAB_DIAGNOSTICS' });
+    if (!resp?.ok) {
+      showMessage(resp?.error || 'Could not capture tab diagnostics', true);
+      return;
+    }
+    showMessage('Saved tab diagnostic snapshot! Download it from the Diagnostics panel in your web app.');
+  });
+}
+
 void initPopup();

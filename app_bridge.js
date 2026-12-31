@@ -1,13 +1,13 @@
-// Companion Web Bridge (v2.1.0)
-if (!window.__ROLEPILOT_BRIDGE_READY_V210__) {
-  window.__ROLEPILOT_BRIDGE_READY_V210__ = true;
+// Companion Web Bridge (v2.2.0)
+if (!window.__ROLEPILOT_BRIDGE_READY_V220__) {
+  window.__ROLEPILOT_BRIDGE_READY_V220__ = true;
 
   function announceStatusToPage(payload) {
     window.postMessage(
       {
         type: 'ROLEPILOT_EXTENSION_STATUS',
         connected: true,
-        version: '2.1.0',
+        version: '2.2.0',
         ...(payload || {}),
       },
       window.location.origin
@@ -32,7 +32,7 @@ if (!window.__ROLEPILOT_BRIDGE_READY_V210__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_BRIDGE_PING') {
-      sendResponse({ ready: true, version: '2.1.0' });
+      sendResponse({ ready: true, version: '2.2.0' });
       return false;
     }
 

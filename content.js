@@ -1,6 +1,6 @@
-// Companion Content Script v2.1.0
-if (!window.__ROLEPILOT_CONTENT_V210__) {
-  window.__ROLEPILOT_CONTENT_V210__ = true;
+// Companion Content Script v2.2.0
+if (!window.__ROLEPILOT_CONTENT_V220__) {
+  window.__ROLEPILOT_CONTENT_V220__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -679,6 +679,372 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     return false;
   }
 
+  let activeFlightRecorder = null;
+
+  function redactSensitiveText(raw = '') {
+    return String(raw || '')
+      .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '<email>')
+      .replace(/(?:\+?\d[\d\s()-]{8,}\d)/g, '<phone>')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function startFlightRecorder(application = null) {
+    activeFlightRecorder = {
+      reportId: `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      startedAtMs: Date.now(),
+      createdAtIso: new Date().toISOString(),
+      application: application || null,
+      initialUrl: window.location.href,
+      timeline: [],
+    };
+    recordFlightEvent('init', 'run_started', {
+      url: window.location.href.split('?')[0],
+      host: window.location.hostname.toLowerCase(),
+      isTopFrame: window === window.top,
+      atsAdapter: getActiveAdapter()?.id || 'generic',
+    });
+  }
+
+  function recordFlightEvent(phase, event, detail = {}) {
+    if (!activeFlightRecorder) return;
+    if (activeFlightRecorder.timeline.length >= 55) return;
+    let safeDetail = {};
+    try {
+      safeDetail = JSON.parse(
+        JSON.stringify(detail || {}, (_k, v) =>
+          typeof v === 'string' ? redactSensitiveText(v).slice(0, 220) : v
+        )
+      );
+    } catch {
+      safeDetail = {};
+    }
+    activeFlightRecorder.timeline.push({
+      tMs: Date.now() - activeFlightRecorder.startedAtMs,
+      phase: String(phase || '').slice(0, 40),
+      event: String(event || '').slice(0, 60),
+      detail: safeDetail,
+    });
+  }
+
+  function describeNodeSkeleton(el) {
+    if (!el || !el.tagName) return null;
+    let rectObj = { x: 0, y: 0, w: 0, h: 0 };
+    try {
+      const r = el.getBoundingClientRect();
+      rectObj = {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+      };
+    } catch {
+      // ignore
+    }
+    const cls =
+      typeof el.className === 'string'
+        ? el.className.replace(/\s+/g, ' ').trim().slice(0, 110)
+        : '';
+    const rootNode = el.getRootNode?.();
+    return {
+      tag: el.tagName.toLowerCase(),
+      type: (el.getAttribute?.('type') || '').slice(0, 24),
+      id: (el.id || '').slice(0, 64),
+      name: (el.getAttribute?.('name') || '').slice(0, 64),
+      className: cls,
+      role: (el.getAttribute?.('role') || '').slice(0, 32),
+      ariaLabel: redactSensitiveText(el.getAttribute?.('aria-label') || '').slice(0, 80),
+      dataAutoId: (
+        el.getAttribute?.('data-automation-id') ||
+        el.getAttribute?.('data-testid') ||
+        el.getAttribute?.('data-test-modal-id') ||
+        ''
+      ).slice(0, 64),
+      disabled: Boolean(isButtonDisabled(el) || el.disabled),
+      readOnly: Boolean(el.readOnly),
+      inShadowDom: Boolean(rootNode && rootNode !== document && rootNode.host),
+      rect: rectObj,
+    };
+  }
+
+  function captureSanitizedDomSnapshot() {
+    const activeRoot = typeof getActiveFormRoot === 'function' ? getActiveFormRoot() : document;
+
+    const allIframes = queryAllDeep(document, 'iframe')
+      .slice(0, 16)
+      .map((f) => {
+        let srcClean = '';
+        try {
+          if (f.src) {
+            const u = new URL(f.src, window.location.href);
+            srcClean = `${u.origin}${u.pathname}`.slice(0, 180);
+          }
+        } catch {
+          srcClean = String(f.src || '').split('?')[0].slice(0, 180);
+        }
+        const r = f.getBoundingClientRect();
+        return {
+          id: (f.id || '').slice(0, 60),
+          name: (f.name || '').slice(0, 60),
+          className: typeof f.className === 'string' ? f.className.slice(0, 80) : '',
+          src: srcClean,
+          visible: isElementVisible(f),
+          rect: {
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+          },
+        };
+      });
+
+    let openShadowHostsCount = 0;
+    try {
+      const sampleAll = document.querySelectorAll('*');
+      for (let i = 0; i < sampleAll.length && i < 2500; i += 1) {
+        if (sampleAll[i].shadowRoot) openShadowHostsCount += 1;
+      }
+    } catch {
+      // ignore
+    }
+
+    const visibleButtons = queryAllDeep(
+      activeRoot,
+      'button, a[href], input[type="submit"], input[type="button"], [role="button"]'
+    )
+      .filter((b) => isElementVisible(b))
+      .slice(0, 28)
+      .map((b) => ({
+        ...describeNodeSkeleton(b),
+        text: redactSensitiveText(
+          typeof extractCleanButtonTexts === 'function'
+            ? extractCleanButtonTexts(b).join(' | ')
+            : b.innerText || b.value || ''
+        ).slice(0, 90),
+      }));
+
+    const visibleFormControls = queryAllDeep(
+      activeRoot,
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), select, textarea, [role="combobox"], [role="radio"], [role="checkbox"], [aria-haspopup="listbox"], [contenteditable="true"]'
+    )
+      .filter((c) =>
+        typeof isControlOrLabelVisible === 'function'
+          ? isControlOrLabelVisible(c)
+          : isElementVisible(c)
+      )
+      .slice(0, 36)
+      .map((c) => {
+        const rawVal = c.isContentEditable
+          ? c.textContent || ''
+          : c.tagName === 'SELECT'
+            ? c.options?.[c.selectedIndex]?.text || c.value || ''
+            : c.value || '';
+        const optsSample =
+          c.tagName === 'SELECT'
+            ? Array.from(c.options || [])
+                .slice(0, 8)
+                .map((o) => (o.text || '').trim().slice(0, 40))
+                .filter(Boolean)
+            : [];
+        return {
+          ...describeNodeSkeleton(c),
+          label: redactSensitiveText(
+            typeof getCleanFieldLabel === 'function' ? getCleanFieldLabel(c) : ''
+          ).slice(0, 110),
+          required: typeof isFieldRequired === 'function' ? isFieldRequired(c) : Boolean(c.required),
+          hasValue: Boolean(String(rawVal).trim().length > 0),
+          valueLength: String(rawVal).trim().length,
+          checked:
+            c.type === 'radio' || c.type === 'checkbox'
+              ? Boolean(c.checked)
+              : c.getAttribute?.('aria-checked') === 'true',
+          optionsSample: optsSample,
+          fieldError: redactSensitiveText(extractNearestFieldError(c)).slice(0, 120),
+        };
+      });
+
+    const loginGate =
+      typeof detectPortalLoginGate === 'function'
+        ? detectPortalLoginGate(document)
+        : { isLoginGate: false, reason: '' };
+    const captchaOrOtp =
+      typeof detectCaptchaOrOtpGate === 'function' ? detectCaptchaOrOtpGate() || '' : '';
+
+    let naukriDrawerSkeleton = null;
+    if (window.location.hostname.toLowerCase().includes('naukri.com')) {
+      const drawer = queryOneDeep(
+        document,
+        '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer"], .chatbot_MessageContainer'
+      );
+      if (drawer && isElementVisible(drawer)) {
+        const botMsgs = queryAllDeep(drawer, '.botItem .botMsg, .botMsg, [class*="botMsg"]');
+        const lastQ = redactSensitiveText(
+          botMsgs[botMsgs.length - 1]?.textContent || ''
+        ).slice(0, 180);
+        const drawerWidgets = queryAllDeep(
+          drawer,
+          'input, select, textarea, button, label, [contenteditable="true"], [role="radio"], [role="combobox"], [class*="chip" i], [class*="datepicker" i], [class*="calendar" i]'
+        )
+          .filter((w) =>
+            typeof isControlOrLabelVisible === 'function'
+              ? isControlOrLabelVisible(w)
+              : isElementVisible(w)
+          )
+          .slice(0, 24)
+          .map((w) => ({
+            ...describeNodeSkeleton(w),
+            text: redactSensitiveText(w.innerText || w.textContent || '').slice(0, 60),
+          }));
+        naukriDrawerSkeleton = {
+          botMessageCount: botMsgs.length,
+          lastBotQuestion: lastQ,
+          visibleDrawerWidgets: drawerWidgets,
+        };
+      }
+    }
+
+    const visibleErrors =
+      typeof collectVisibleFormErrors === 'function'
+        ? collectVisibleFormErrors(activeRoot, { includeHtml5Invalid: true })
+            .slice(0, 10)
+            .map((e) => redactSensitiveText(e).slice(0, 160))
+        : [];
+
+    return {
+      url: window.location.href.split('#')[0].slice(0, 320),
+      host: window.location.hostname.toLowerCase(),
+      pageTitle: redactSensitiveText(document.title || '').slice(0, 140),
+      isTopFrame: window === window.top,
+      atsAdapter: getActiveAdapter()?.id || 'generic',
+      viewport: { w: window.innerWidth, h: window.innerHeight },
+      hasOpenModal:
+        typeof hasOpenApplicationModal === 'function' ? hasOpenApplicationModal() : false,
+      loginWallSignals: {
+        isLoginGate: Boolean(loginGate?.isLoginGate),
+        reason: String(loginGate?.reason || '').slice(0, 120),
+        hasPasswordInput: Boolean(queryOneDeep(document, 'input[type="password"]')),
+        captchaOrOtp: String(captchaOrOtp).slice(0, 100),
+      },
+      shadowInfo: {
+        openShadowHostsCount,
+        hasLinkedInInteropShadow: Boolean(document.querySelector('#interop-outlet')?.shadowRoot),
+      },
+      iframes: allIframes,
+      visibleButtons,
+      visibleFormControls,
+      visibleErrors,
+      naukriDrawerSkeleton,
+      pageTextExcerpt: redactSensitiveText((activeRoot.innerText || '').slice(0, 1200)).slice(
+        0,
+        950
+      ),
+    };
+  }
+
+  function classifyFailureCategory(status = '', notes = '', domSnapshot = null) {
+    if (status === 'applied_form') return 'applied_verified';
+    if (status === 'email_draft_ready') return 'converted_to_email';
+    if (status === 'skipped_portal_limit' || status === 'rate_limited_cooldown') {
+      return 'portal_closed_or_limit';
+    }
+    const n = String(notes || '').toLowerCase();
+    if (/missing (personal|required|naukri|mandatory)/.test(n)) return 'missing_personal_fact';
+    if (
+      domSnapshot?.loginWallSignals?.captchaOrOtp ||
+      /\b(captcha|otp|verification code|security check|2fa)\b/.test(n)
+    ) {
+      return 'human_verification_gate';
+    }
+    if (
+      domSnapshot?.loginWallSignals?.isLoginGate ||
+      (domSnapshot?.loginWallSignals?.hasPasswordInput && /\b(sign[\s-]?in|log[\s-]?in|account|register)\b/.test(n)) ||
+      /\b(account sign-in|registration required|login required)\b/.test(n)
+    ) {
+      return 'account_login_wall';
+    }
+    if (/naukri chatbot/.test(n)) return 'naukri_chatbot_stuck';
+    if ((domSnapshot?.visibleErrors?.length || 0) > 0 || /\b(validation error|form error)\b/.test(n)) {
+      return 'validation_error_unresolved';
+    }
+    if (
+      (domSnapshot?.visibleFormControls?.length || 0) === 0 &&
+      (domSnapshot?.iframes || []).some((f) => f.visible && f.rect.w >= 240 && f.rect.h >= 160)
+    ) {
+      return 'cross_origin_iframe_blocked';
+    }
+    if (/\b(did not advance|remained disabled|unconfirmed submit|tried 3 times|stopped after 3)\b/.test(n)) {
+      return 'button_click_stalled';
+    }
+    if (/\bno active submit button\b/.test(n)) return 'no_apply_or_submit_button';
+    return 'other_stuck';
+  }
+
+  function finalizeFlightRecorderReport(res, fallbackApp = null) {
+    const snap = captureSanitizedDomSnapshot();
+    const app = fallbackApp || activeFlightRecorder?.application || null;
+    const status = String(res?.status || 'needs_human_click');
+    const notes = String(res?.notes || '');
+    return {
+      reportId:
+        activeFlightRecorder?.reportId ||
+        `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAtIso: activeFlightRecorder?.createdAtIso || new Date().toISOString(),
+      durationMs: activeFlightRecorder ? Date.now() - activeFlightRecorder.startedAtMs : 0,
+      applicationId: app?.id || '',
+      company: app?.company || window.location.hostname,
+      roleTitle:
+        app?.roleTitle ||
+        document.querySelector('h1')?.textContent?.trim()?.slice(0, 120) ||
+        document.title?.slice(0, 120) ||
+        'Role',
+      sourcePortal: app?.sourcePortal || (typeof detectPortalLabel === 'function' ? detectPortalLabel() : ''),
+      initialJobUrl: app?.jobUrl || activeFlightRecorder?.initialUrl || window.location.href,
+      finalUrl: window.location.href.split('#')[0].slice(0, 350),
+      finalHost: window.location.hostname.toLowerCase(),
+      atsAdapter: getActiveAdapter()?.id || 'generic',
+      outcomeStatus: status,
+      failureCategory: classifyFailureCategory(status, notes, snap),
+      summaryNotes: redactSensitiveText(notes).slice(0, 500),
+      timeline: activeFlightRecorder?.timeline || [],
+      domSnapshot: snap,
+    };
+  }
+
+  function deepElementFromPoint(x, y) {
+    let hit = null;
+    try {
+      hit = document.elementFromPoint(x, y);
+      let guard = 0;
+      while (hit && hit.shadowRoot && guard < 6) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+        guard += 1;
+      }
+    } catch {
+      return hit;
+    }
+    return hit;
+  }
+
+  function isSameOrRelatedClickTarget(targetEl, hitEl) {
+    if (!targetEl || !hitEl) return false;
+    if (targetEl === hitEl || targetEl.contains?.(hitEl) || hitEl.contains?.(targetEl)) return true;
+    const tRoot = targetEl.getRootNode?.();
+    const hRoot = hitEl.getRootNode?.();
+    if (tRoot && tRoot !== document && tRoot === hRoot) {
+      if (targetEl.closest?.('button, label, a, [role="button"]') === hitEl.closest?.('button, label, a, [role="button"]')) {
+        return true;
+      }
+    }
+    if (targetEl.id && hitEl.closest?.(`label[for="${CSS.escape(targetEl.id)}"]`)) return true;
+    if (targetEl.tagName === 'LABEL' && targetEl.getAttribute('for')) {
+      const linkedId = targetEl.getAttribute('for');
+      if (hitEl.id === linkedId) return true;
+    }
+    return false;
+  }
+
   function dispatchHumanClick(el) {
     if (!el) return false;
     try {
@@ -701,6 +1067,160 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       el.dispatchEvent(new MouseEvent('click', evtInit));
     }
     return true;
+  }
+
+  async function dispatchTrustedOrHumanClick(el, labelHint = '') {
+    if (!el) return false;
+    try {
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    } catch {
+      try {
+        el.scrollIntoView({ block: 'nearest' });
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((r) => setTimeout(r, 55));
+
+    if (window === window.top) {
+      try {
+        const rect = el.getBoundingClientRect();
+        const cx = Math.round(rect.left + rect.width / 2);
+        const cy = Math.round(rect.top + rect.height / 2);
+        const inViewport =
+          rect.width >= 4 &&
+          rect.height >= 4 &&
+          cx >= 2 &&
+          cy >= 2 &&
+          cx <= window.innerWidth - 2 &&
+          cy <= window.innerHeight - 2;
+
+        if (inViewport) {
+          const hitEl = deepElementFromPoint(cx, cy);
+          if (!hitEl || isSameOrRelatedClickTarget(el, hitEl)) {
+            const cdpResp = await chrome.runtime
+              .sendMessage({
+                type: 'CONTENT_CDP_TRUSTED_CLICK',
+                x: cx,
+                y: cy,
+              })
+              .catch(() => null);
+
+            if (cdpResp?.ok) {
+              recordFlightEvent('input', 'click_cdp_trusted', {
+                hint: labelHint.slice(0, 60),
+                tag: el.tagName?.toLowerCase() || '',
+                x: cx,
+                y: cy,
+              });
+              return true;
+            }
+          } else {
+            recordFlightEvent('input', 'click_obstructed_fallback_dom', {
+              hint: labelHint.slice(0, 60),
+              obstructedBy: `${hitEl.tagName?.toLowerCase() || ''}.${String(
+                hitEl.className || ''
+              ).slice(0, 50)}`,
+            });
+          }
+        }
+      } catch {
+        // fall through to synthetic click
+      }
+    }
+
+    const ok = dispatchHumanClick(el);
+    recordFlightEvent('input', 'click_dom_synthetic', {
+      hint: labelHint.slice(0, 60),
+      tag: el.tagName?.toLowerCase() || '',
+    });
+    return ok;
+  }
+
+  async function setTrustedInputValue(el, value, fieldLabel = '', forceCdp = false) {
+    if (!el || value === undefined || value === null || String(value) === '') return false;
+    const strVal = String(value);
+
+    // Native <select>, date, month, radio, checkbox stay on setReactSafeValue
+    if (
+      el.tagName === 'SELECT' ||
+      el.type === 'date' ||
+      el.type === 'month' ||
+      el.type === 'checkbox' ||
+      el.type === 'radio'
+    ) {
+      return setReactSafeValue(el, strVal, fieldLabel);
+    }
+
+    let syntheticOk = false;
+    if (!(el.isContentEditable && forceCdp)) {
+      syntheticOk = setReactSafeValue(el, strVal, fieldLabel);
+    }
+
+    const readCurrent = () =>
+      (el.isContentEditable ? el.textContent || '' : el.value || '').trim();
+
+    const stuckAfterSynthetic = readCurrent() === strVal.trim();
+    if (syntheticOk && stuckAfterSynthetic && !forceCdp) {
+      return true;
+    }
+
+    // Upgrade to Chrome Debugger CDP hardware text insertion (isTrusted: true) whenever forceCdp is requested or React/Angular wiped the synthetic assignment!
+    if (window === window.top && isElementVisible(el)) {
+      try {
+        el.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        await new Promise((r) => setTimeout(r, 45));
+        const rect = el.getBoundingClientRect();
+        const cx = Math.round(rect.left + Math.min(rect.width / 2, 60));
+        const cy = Math.round(rect.top + rect.height / 2);
+        const hitEl = deepElementFromPoint(cx, cy);
+        const useCoords =
+          rect.width >= 6 &&
+          rect.height >= 6 &&
+          cx >= 2 &&
+          cy >= 2 &&
+          cx <= window.innerWidth - 2 &&
+          cy <= window.innerHeight - 2 &&
+          (!hitEl || isSameOrRelatedClickTarget(el, hitEl));
+
+        if (!useCoords) {
+          el.focus?.();
+        }
+        const cdpResp = await chrome.runtime
+          .sendMessage({
+            type: 'CONTENT_CDP_TRUSTED_TYPE',
+            x: useCoords ? cx : null,
+            y: useCoords ? cy : null,
+            text: strVal,
+            clearExisting: true,
+          })
+          .catch(() => null);
+
+        if (cdpResp?.ok) {
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          const stuckAfterCdp = readCurrent().length > 0;
+          recordFlightEvent('input', 'type_cdp_trusted', {
+            field: fieldLabel.slice(0, 60),
+            stuck: stuckAfterCdp,
+          });
+          if (stuckAfterCdp) return true;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (!syntheticOk) {
+      syntheticOk = setReactSafeValue(el, strVal, fieldLabel);
+    }
+    if (readCurrent().length === 0) {
+      recordFlightEvent('input', 'value_failed_to_stick', {
+        field: fieldLabel.slice(0, 60),
+        tag: el.tagName?.toLowerCase() || '',
+        type: el.type || '',
+      });
+    }
+    return syntheticOk;
   }
 
   function extractNearestFieldError(el) {
@@ -1638,7 +2158,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     if (!pickNode && String(typedValue).includes(',')) {
       const headToken = String(typedValue).split(',')[0].trim();
       if (headToken.length >= 2) {
-        typeIntoComboboxInput(inputEl, headToken);
+        await typeIntoComboboxInput(inputEl, headToken);
         await sleep(380);
         optNodes = getVisiblePopupOptions();
         pickNode = findBestPopupOptionMatch(optNodes, headToken, combinedDesc);
@@ -1647,14 +2167,14 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
     // If still no match on a University/College typeahead, type "Other" and click the "Other" suggestion
     if (!pickNode && isUniversityOrCollegeField(combinedDesc)) {
-      typeIntoComboboxInput(inputEl, 'Other');
+      await typeIntoComboboxInput(inputEl, 'Other');
       await sleep(380);
       optNodes = getVisiblePopupOptions();
       pickNode = findBestPopupOptionMatch(optNodes, 'Other', combinedDesc);
     }
 
     if (pickNode) {
-      dispatchHumanClick(pickNode);
+      await dispatchTrustedOrHumanClick(pickNode, `typeahead_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
       return true;
     }
@@ -1734,7 +2254,6 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
           ? lbEl.previousElementSibling
           : lbEl.parentElement?.querySelector('select');
       if (prevSel && setReactSafeValue(prevSel, targetValue, fieldLabel)) {
-        // Check if Select2 UI updated; if not, fall through to UI click
         const afterTxt = getListboxButtonCurrentValue(lbEl);
         if (afterTxt && !/^(select|choose|--|please select)/i.test(afterTxt)) {
           return true;
@@ -1744,7 +2263,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
     const openTarget =
       lbEl.querySelector?.('.select2-selection, .select2-choice') || lbEl;
-    dispatchHumanClick(openTarget);
+    await dispatchTrustedOrHumanClick(openTarget, `listbox_open:${fieldLabel.slice(0, 30)}`);
     await sleep(240);
 
     let optNodes = getVisiblePopupOptions();
@@ -1760,7 +2279,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
       if (popupSearchInput) {
         for (const cand of expandTargetWithCitySynonyms(targetValue)) {
-          typeIntoComboboxInput(popupSearchInput, cand);
+          await typeIntoComboboxInput(popupSearchInput, cand);
           await sleep(340);
           optNodes = getVisiblePopupOptions();
           pickNode = findBestPopupOptionMatch(optNodes, cand, combinedDesc);
@@ -1770,7 +2289,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     }
 
     if (pickNode) {
-      dispatchHumanClick(pickNode);
+      await dispatchTrustedOrHumanClick(pickNode, `listbox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
       return true;
     }
@@ -1826,13 +2345,18 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     return texts;
   }
 
-  function typeIntoComboboxInput(comboEl, text) {
-    const proto = window.HTMLInputElement.prototype;
-    const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (nativeSetter) nativeSetter.call(comboEl, String(text));
-    else comboEl.value = String(text);
-    comboEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(text) }));
-    comboEl.dispatchEvent(new Event('change', { bubbles: true }));
+  async function typeIntoComboboxInput(comboEl, text) {
+    if (!comboEl) return;
+    if (String(text) === '') {
+      const proto = window.HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (nativeSetter) nativeSetter.call(comboEl, '');
+      else comboEl.value = '';
+      comboEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: '' }));
+      comboEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    await setTrustedInputValue(comboEl, String(text), 'Combobox Search', true);
   }
 
   async function selectCustomComboboxOption(comboEl, targetValue, fieldLabel = '') {
@@ -1846,12 +2370,12 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       comboEl.closest?.('.select__control, [class*="select__control" i], [role="combobox"]') ||
       comboEl;
 
-    dispatchHumanClick(clickTarget);
+    await dispatchTrustedOrHumanClick(clickTarget, `combobox_open:${fieldLabel.slice(0, 30)}`);
     comboEl.focus?.();
     comboEl.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true })
     );
-    await sleep(200);
+    await sleep(220);
 
     let optNodes = getVisiblePopupOptions();
     const candidateTargets = expandTargetWithCitySynonyms(targetValue);
@@ -1862,7 +2386,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       pickNode = findBestPopupOptionMatch(optNodes, cand, '');
       if (pickNode) break;
       if (comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
-        typeIntoComboboxInput(comboEl, cand);
+        await typeIntoComboboxInput(comboEl, cand);
         await sleep(360);
         optNodes = getVisiblePopupOptions();
         pickNode = findBestPopupOptionMatch(optNodes, cand, '');
@@ -1874,7 +2398,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
       if (!pickNode && comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
         for (const fallbackTerm of ['Other', 'Not Listed', 'Others']) {
-          typeIntoComboboxInput(comboEl, fallbackTerm);
+          await typeIntoComboboxInput(comboEl, fallbackTerm);
           await sleep(360);
           optNodes = getVisiblePopupOptions();
           pickNode = findBestPopupOptionMatch(optNodes, fallbackTerm, combinedDesc);
@@ -1884,13 +2408,13 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     }
 
     if (pickNode) {
-      dispatchHumanClick(pickNode);
+      await dispatchTrustedOrHumanClick(pickNode, `combobox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
       return true;
     }
 
     if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
-      typeIntoComboboxInput(comboEl, '');
+      await typeIntoComboboxInput(comboEl, '');
     }
     comboEl.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
@@ -3365,6 +3889,10 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     if (!entry || fixedValue === undefined || fixedValue === null || String(fixedValue).trim() === '') {
       return false;
     }
+    recordFlightEvent('repair', 'applying_field_fix', {
+      label: String(entry.label || '').slice(0, 70),
+      kind: entry.kind || 'text',
+    });
     if (entry.kind === 'radio' && Array.isArray(entry.optionMap)) {
       return selectRadioGroupOption(entry.optionMap, fixedValue);
     }
@@ -3379,7 +3907,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       return selectListboxButtonOption(entry.el, fixedValue, entry.label || '');
     }
     if (entry.el) {
-      const ok = setReactSafeValue(entry.el, fixedValue, entry.label || '');
+      const ok = await setTrustedInputValue(entry.el, fixedValue, entry.label || '', true);
       if (ok && shouldCheckTypeahead(entry.el, entry.label || '')) {
         await tryClickTypeaheadSuggestion(entry.el, fixedValue, entry.label || '');
       }
@@ -4152,8 +4680,9 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
             await humanPause(150, 320);
           }
         } else if (item.el) {
-          if (setReactSafeValue(item.el, decision.value, item.label)) {
-            if (shouldCheckTypeahead(item.el, item.label)) {
+          const isTypeahead = shouldCheckTypeahead(item.el, item.label);
+          if (await setTrustedInputValue(item.el, decision.value, item.label, isTypeahead)) {
+            if (isTypeahead) {
               await tryClickTypeaheadSuggestion(item.el, decision.value, item.label);
             }
             filledCount += 1;
@@ -4240,6 +4769,15 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         });
       }
     }
+
+    recordFlightEvent('form_fill', 'form_scan_summary', {
+      totalControls: taggedFieldMap.size,
+      filledNow: filledCount,
+      attachedResume: attachedCount,
+      sentToGemini: unresolvedItems.length,
+      aiSucceeded,
+      missingRequired: missingQuestions.map((q) => q.question.slice(0, 70)),
+    });
 
     return {
       filledCount,
@@ -4529,14 +5067,14 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     return null;
   }
 
-  function clickNaukriRadioEntry(entry) {
+  async function clickNaukriRadioEntry(entry) {
     if (!entry) return false;
     if (entry.labelEl && isElementVisible(entry.labelEl)) {
-      dispatchHumanClick(entry.labelEl);
+      await dispatchTrustedOrHumanClick(entry.labelEl, `naukri_radio:${entry.text.slice(0, 40)}`);
     }
     if (entry.radio) {
       if (!entry.radio.checked) {
-        dispatchHumanClick(entry.radio);
+        await dispatchTrustedOrHumanClick(entry.radio, `naukri_radio_inp:${entry.text.slice(0, 40)}`);
       }
       if (!entry.radio.checked) {
         entry.radio.checked = true;
@@ -4810,7 +5348,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       const formattedText = parsedDate
         ? `${parsedDate.monthFull} ${parsedDate.year}`
         : rawDateAns;
-      if (setNaukriChatTextInput(plainEditableText[0], formattedText)) {
+      if (await setNaukriChatTextInput(plainEditableText[0], formattedText)) {
         return { handled: true, filled: true };
       }
     }
@@ -4818,31 +5356,11 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     return { handled: true, filled: false };
   }
 
-  function setNaukriChatTextInput(chatInput, value) {
+  async function setNaukriChatTextInput(chatInput, value) {
     if (!chatInput || !isElementVisible(chatInput)) return false;
     const strVal = String(value || '').trim();
     if (!strVal) return false;
-    chatInput.focus?.();
-    if (chatInput.isContentEditable) {
-      chatInput.textContent = '';
-      try {
-        document.execCommand('selectAll', false, null);
-        document.execCommand('insertText', false, strVal);
-      } catch {
-        // fallback below
-      }
-      if ((chatInput.textContent || '').trim() !== strVal) {
-        chatInput.textContent = strVal;
-      }
-      chatInput.dispatchEvent(
-        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: strVal })
-      );
-      chatInput.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
-      chatInput.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
-      chatInput.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    }
-    return setReactSafeValue(chatInput, strVal);
+    return setTrustedInputValue(chatInput, strVal, 'Naukri Chat Input', true);
   }
 
   async function waitForNaukriChatbotTurn(prevBotCount = 0, prevLastQuestion = '', maxWaitMs = 5800) {
@@ -5034,7 +5552,11 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
           };
         }
 
-        clickNaukriRadioEntry(pickedEntry);
+        await clickNaukriRadioEntry(pickedEntry);
+        recordFlightEvent('naukri_chatbot', 'selected_radio', {
+          question: rawQuestion.slice(0, 100),
+          option: pickedEntry.text.slice(0, 80),
+        });
         stepAnswered = true;
         answeredCount += 1;
       }
@@ -5227,15 +5749,22 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
             };
           }
 
-          if (setNaukriChatTextInput(chatInput, resolvedValue)) {
+          if (await setNaukriChatTextInput(chatInput, resolvedValue)) {
             stepAnswered = true;
             answeredCount += 1;
+            recordFlightEvent('naukri_chatbot', 'typed_text_answer', {
+              question: rawQuestion.slice(0, 110),
+              valueLen: String(resolvedValue).length,
+            });
           }
         }
       }
 
       // NEVER click Send/Save if we couldn't answer the current chatbot widget (prevents submitting default "Dec 2026" or looping!)
       if (!stepAnswered) {
+        recordFlightEvent('naukri_chatbot', 'widget_unanswered_paused', {
+          question: rawQuestion.slice(0, 110),
+        });
         return {
           done: true,
           status: 'needs_human_click',
@@ -5251,7 +5780,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
       if (sendBtn) {
         await notifyBackgroundExpectingNavigation(application);
-        dispatchHumanClick(sendBtn);
+        await dispatchTrustedOrHumanClick(sendBtn, 'naukri_send');
       }
       await sleep(1100);
     }
@@ -5345,7 +5874,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     );
     if (manualRedirectLink) {
       await notifyBackgroundExpectingNavigation(application);
-      dispatchHumanClick(manualRedirectLink);
+      await dispatchTrustedOrHumanClick(manualRedirectLink, 'redirect_interstitial');
       await sleep(1200);
       if (await checkPopupTabTransferred(application)) {
         return { handled: true, status: 'awaiting_popup_tab' };
@@ -5411,6 +5940,9 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       visibleErrors.length === 0 &&
       detectPositiveSubmissionConfirmation(beforeUrl, beforeInputCount)
     ) {
+      recordFlightEvent('verify_submit', 'confirmed_deterministic', {
+        afterUrl: window.location.href.split('?')[0],
+      });
       showBanner('Verified: application submitted successfully!', 'green');
       return {
         status: 'applied_form',
@@ -5451,6 +5983,12 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       taggedFieldMap
     );
     const analysis = aiCheck?.analysis;
+    recordFlightEvent('verify_submit', 'ai_verification_result', {
+      repairAttempt,
+      state: analysis?.state || '',
+      visibleErrorsCount: visibleErrors.length,
+      fixesCount: analysis?.fieldFixes?.length || 0,
+    });
 
     if (analysis?.state === 'recruiter_email_popup' && analysis.recruiterEmail) {
       return convertJobToEmailOutreach(
@@ -5547,7 +6085,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         if (btnToClick && isElementVisible(btnToClick) && !isButtonDisabled(btnToClick)) {
           await humanPause(550, 950);
           await notifyBackgroundExpectingNavigation(application);
-          dispatchHumanClick(btnToClick);
+          await dispatchTrustedOrHumanClick(btnToClick, 'retry_submit');
           return verifySubmissionOutcome({
             profile,
             application,
@@ -5572,7 +6110,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         const confirmBtn = aiCheck.buttonMap.get(analysis.targetButtonId);
         if (confirmBtn && confirmBtn !== submitBtn && isElementVisible(confirmBtn)) {
           await notifyBackgroundExpectingNavigation(application);
-          dispatchHumanClick(confirmBtn);
+          await dispatchTrustedOrHumanClick(confirmBtn, 'confirm_dialog_submit');
           return verifySubmissionOutcome({
             profile,
             application,
@@ -5605,13 +6143,40 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
   // ============================================================================
   // 7. End-to-End Autonomous Apply Orchestrator (14 ATS Skills + Auto Google SSO + Cross-Site Redirects)
   // ============================================================================
+  function findAnyCandidateFormIframe() {
+    if (window !== window.top) return null;
+    const allFrames = queryAllDeep(document, 'iframe');
+    return (
+      allFrames.find((f) => {
+        if (!isElementVisible(f)) return false;
+        const rect = f.getBoundingClientRect();
+        if (rect.width < 260 || rect.height < 180) return false;
+        const sig = `${f.src || ''} ${f.id || ''} ${f.name || ''} ${f.className || ''}`.toLowerCase();
+        if (
+          /(recaptcha|hcaptcha|turnstile|cloudflare|googletagmanager|doubleclick|googlesyndication|youtube\.com|vimeo\.com|facebook\.com|analytics|hotjar|intercom)/i.test(
+            sig
+          )
+        ) {
+          return false;
+        }
+        return true;
+      }) || null
+    );
+  }
+
   function findEmbeddedAtsIframe() {
     if (window !== window.top) return null;
     const iframes = queryAllDeep(
       document,
-      'iframe[src*="smartapply.indeed"], iframe[src*="apply.indeed"], iframe[src*="indeedapply"], iframe[name*="indeedapply" i], iframe[id*="indeedapply" i], iframe[src*="greenhouse.io/embed"], iframe#grnhse_iframe, iframe[src*="icims.com"], iframe[src*="workable.com"]'
+      'iframe[src*="smartapply.indeed"], iframe[src*="apply.indeed"], iframe[src*="indeedapply"], iframe[name*="indeedapply" i], iframe[id*="indeedapply" i], iframe[src*="greenhouse.io"], iframe#grnhse_iframe, iframe[src*="lever.co"], iframe[src*="ashbyhq.com"], iframe[src*="myworkdayjobs.com"], iframe[src*="smartrecruiters.com"], iframe[src*="icims.com"], iframe[src*="workable.com"], iframe[src*="bamboohr.com"], iframe[src*="recruitee.com"], iframe[src*="applytojob.com"], iframe[src*="darwinbox"], iframe[src*="taleo.net"], iframe[src*="successfactors"], iframe[src*="personio"], iframe[src*="zohorecruit"], iframe[src*="freshteam"]'
     );
-    return iframes.find((f) => isElementVisible(f)) || null;
+    return (
+      iframes.find((f) => {
+        if (!isElementVisible(f)) return false;
+        const r = f.getBoundingClientRect();
+        return r.width >= 220 && r.height >= 140;
+      }) || null
+    );
   }
 
   function hasOpenApplicationModal() {
@@ -6113,7 +6678,11 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         showBanner(`RolePilot clicking "${choice.label}" to start application...`, 'green');
         await humanPause(650, 1200);
         await notifyBackgroundExpectingNavigation(application);
-        dispatchHumanClick(choice.el);
+        recordFlightEvent('phase_a', 'click_apply_choice', {
+          kind: choice.kind,
+          label: choice.label,
+        });
+        await dispatchTrustedOrHumanClick(choice.el, `choice:${choice.label}`);
         await sleep(1500);
         if (await checkPopupTabTransferred(application)) {
           return { handled: true, earlyStatus: 'awaiting_popup_tab' };
@@ -6157,7 +6726,8 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       } else {
         await humanPause(650, 1200);
         await notifyBackgroundExpectingNavigation(application);
-        dispatchHumanClick(choice.el);
+        recordFlightEvent('phase_a', 'click_apply_with_resume', { label: choice.label });
+        await dispatchTrustedOrHumanClick(choice.el, `apply_with_resume:${choice.label}`);
       }
 
       const uploadPollStart = Date.now();
@@ -6223,7 +6793,8 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
               );
               await humanPause(700, 1300);
               await notifyBackgroundExpectingNavigation(application);
-              dispatchHumanClick(confirmUploadBtn);
+              recordFlightEvent('phase_a', 'click_confirm_resume_upload', { label: cLabel });
+              await dispatchTrustedOrHumanClick(confirmUploadBtn, `confirm_upload:${cLabel}`);
               await sleep(1600);
               await waitForStepContentSettle(4000);
             }
@@ -6262,6 +6833,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         findInitialApplyTrigger(application);
 
       if (!trigger) {
+        recordFlightEvent('phase_a', 'no_deterministic_apply_trigger_asking_ai');
         const aiFind = await askAiForActionOrVerification('find_action', application, document);
         if (aiFind?.analysis?.state === 'recruiter_email_popup' && aiFind.analysis.recruiterEmail) {
           return convertJobToEmailOutreach(
@@ -6302,7 +6874,11 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
           await humanPause(950, 1850);
           await notifyBackgroundExpectingNavigation(application);
-          dispatchHumanClick(trigger.el);
+          recordFlightEvent('phase_a', 'clicking_initial_apply', {
+            kind: trigger.kind || 'apply',
+            label: btnLabel,
+          });
+          await dispatchTrustedOrHumanClick(trigger.el, `apply:${btnLabel}`);
 
           const clickedChoiceEls = new Set([trigger.el]);
           const waitStart = Date.now();
@@ -6743,7 +7319,12 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         showBanner(`Clicking "${submitLabel}" & verifying confirmation...`, 'green');
         await humanPause(850, 1650);
         await notifyBackgroundExpectingNavigation(application);
-        dispatchHumanClick(submitBtn);
+        recordFlightEvent('phase_b', 'clicking_submit', {
+          step: wizardStep + 1,
+          label: submitLabel,
+          totalFilled,
+        });
+        await dispatchTrustedOrHumanClick(submitBtn, `submit:${submitLabel}`);
 
         return verifySubmissionOutcome({
           profile,
@@ -6769,7 +7350,12 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
         await humanPause(750, 1450);
         await notifyBackgroundExpectingNavigation(application);
-        dispatchHumanClick(nextBtn);
+        recordFlightEvent('phase_b', 'clicking_next', {
+          step: wizardStep + 1,
+          label: nextLabel,
+          heading: beforeHeading.slice(0, 70),
+        });
+        await dispatchTrustedOrHumanClick(nextBtn, `next:${nextLabel}`);
         await sleep(1850);
         await waitForStepContentSettle(3600);
 
@@ -6814,6 +7400,14 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
           window.location.href === beforeStepUrl &&
           getActiveStepHeading(afterRoot) === beforeHeading &&
           buildQuickControlSignature(afterRoot) === beforeCtrlSig;
+
+        if (afterStepErrors.length > 0 || stepStalled) {
+          recordFlightEvent('phase_b', 'step_stalled_or_errors', {
+            step: wizardStep + 1,
+            stepStalled,
+            errors: afterStepErrors.slice(0, 4).map((e) => redactSensitiveText(e).slice(0, 120)),
+          });
+        }
 
         for (
           let fixRound = 0;
@@ -6913,7 +7507,8 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
           );
           await humanPause(550, 950);
           await notifyBackgroundExpectingNavigation(application);
-          dispatchHumanClick(retryNext);
+          recordFlightEvent('phase_b', 'retry_next_after_repair', { round: fixRound + 1 });
+          await dispatchTrustedOrHumanClick(retryNext, 'retry_next');
           await sleep(1900);
           await waitForStepContentSettle(3600);
 
@@ -6983,9 +7578,24 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       };
     }
 
+    if (
+      window === window.top &&
+      totalFilled === 0 &&
+      countVisibleFormInputs(document) <= 1 &&
+      !window.__RP_TRIED_IFRAME_DELEGATE__ &&
+      findAnyCandidateFormIframe()
+    ) {
+      window.__RP_TRIED_IFRAME_DELEGATE__ = true;
+      recordFlightEvent('phase_b', 'fallback_iframe_delegate', {
+        reason: 'Top frame has <=1 inputs while visible candidate iframe exists',
+      });
+      return { status: 'delegate_to_iframe' };
+    }
+
     if (lastDisabledSubmitBtn) {
       const btnTxt = extractCleanButtonTexts(lastDisabledSubmitBtn)[0] || 'Submit';
       const disNote = `"${btnTxt}" button remained disabled by portal (check required verification or attachment on tab).`;
+      recordFlightEvent('phase_b', 'submit_remained_disabled', { button: btnTxt });
       showBanner(disNote, 'amber');
       return {
         status: 'needs_human_click',
@@ -6996,6 +7606,11 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       };
     }
 
+    recordFlightEvent('phase_b', 'no_submit_button_found', {
+      totalFilled,
+      totalAttached,
+      visibleInputs: countVisibleFormInputs(getActiveFormRoot()),
+    });
     showBanner(
       'Could not verify an active Submit button — tab kept open & moving to next jobs.',
       'amber'
@@ -7014,7 +7629,7 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
     if (window !== window.top) {
       const subHost = window.location.hostname.toLowerCase();
       const isAtsFrame =
-        /(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|recruitee\.com|applytojob\.com|darwinbox)/i.test(
+        /(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|recruitee\.com|applytojob\.com|darwinbox|personio|zohorecruit|freshteam)/i.test(
           subHost
         ) || countVisibleFormInputs() >= 2;
       if (!isAtsFrame) {
@@ -7026,9 +7641,15 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
       return { status: 'in_progress' };
     }
     activeApplyRunInProgress = true;
+    startFlightRecorder(application);
 
     try {
-      return await executeAutonomousApplySteps(profile, application, 0);
+      const outcome = await executeAutonomousApplySteps(profile, application, 0);
+      recordFlightEvent('done', 'flow_outcome', {
+        status: outcome?.status || '',
+        notes: String(outcome?.notes || '').slice(0, 160),
+      });
+      return outcome;
     } finally {
       activeApplyRunInProgress = false;
     }
@@ -7717,7 +8338,56 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.1.0' });
+      sendResponse({ ready: true, version: '2.2.0' });
+      return false;
+    }
+
+    if (msg?.type === 'EXT_CAPTURE_DIAGNOSTICS') {
+      try {
+        const snap = captureSanitizedDomSnapshot();
+        const manual = Boolean(msg.manualSnapshot);
+        const app = msg.application || activeFlightRecorder?.application || null;
+        const notes =
+          msg.summaryNotes ||
+          (manual
+            ? 'Manual diagnostic snapshot captured from active browser tab.'
+            : 'Diagnostic snapshot captured by background watchdog.');
+        const category =
+          msg.failureCategory ||
+          (manual ? 'manual_snapshot' : classifyFailureCategory('needs_human_click', notes, snap));
+        const report = {
+          reportId: `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          createdAtIso: new Date().toISOString(),
+          durationMs: activeFlightRecorder ? Date.now() - activeFlightRecorder.startedAtMs : 0,
+          applicationId: app?.id || '',
+          company: app?.company || document.title?.slice(0, 80) || window.location.hostname,
+          roleTitle:
+            app?.roleTitle ||
+            document.querySelector('h1')?.textContent?.trim()?.slice(0, 120) ||
+            document.title?.slice(0, 120) ||
+            'Captured Tab',
+          sourcePortal: app?.sourcePortal || detectPortalLabel(),
+          initialJobUrl: app?.jobUrl || window.location.href,
+          finalUrl: window.location.href,
+          finalHost: window.location.hostname.toLowerCase(),
+          atsAdapter: getActiveAdapter()?.id || 'generic',
+          outcomeStatus: manual ? 'manual_snapshot' : 'needs_human_click',
+          failureCategory: category,
+          summaryNotes: redactSensitiveText(notes).slice(0, 500),
+          timeline: activeFlightRecorder?.timeline || [
+            {
+              tMs: 0,
+              phase: manual ? 'manual_capture' : 'watchdog_capture',
+              event: 'snapshot_taken',
+              detail: { url: window.location.href.split('?')[0] },
+            },
+          ],
+          domSnapshot: snap,
+        };
+        sendResponse({ ok: true, report });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
       return false;
     }
 
@@ -7776,22 +8446,28 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
         try {
           const res = await runAutonomousApplyFlow(msg.profile, msg.application);
           if (res?.status === 'delegate_to_iframe') {
+            const iframeDiag = finalizeFlightRecorderReport(res, msg.application);
             await chrome.runtime.sendMessage({
               type: 'CONTENT_DELEGATE_TO_IFRAME',
               application: msg.application || null,
+              diagnosticReport: iframeDiag,
             });
             sendResponse(res);
             return;
           }
-          if (
-            msg.application?.id &&
+          const isTerminalOutcome =
             res?.status &&
             res.status !== 'navigating_to_form' &&
             res.status !== 'awaiting_popup_tab' &&
             res.status !== 'awaiting_google_sso' &&
             res.status !== 'in_progress' &&
-            res.status !== 'ignored_subframe'
-          ) {
+            res.status !== 'ignored_subframe';
+
+          const diagnosticReport = isTerminalOutcome
+            ? finalizeFlightRecorderReport(res, msg.application)
+            : null;
+
+          if (msg.application?.id && isTerminalOutcome) {
             await chrome.runtime.sendMessage({
               type: 'CONTENT_REPORT_STATUS',
               applicationId: msg.application.id,
@@ -7802,19 +8478,41 @@ if (!window.__ROLEPILOT_CONTENT_V210__) {
               skipServerUpdate: Boolean(
                 res.skipServerUpdate || res.status === 'email_draft_ready'
               ),
+              diagnosticReport,
             });
+          } else if (diagnosticReport) {
+            await chrome.runtime
+              .sendMessage({
+                type: 'CONTENT_SUBMIT_DIAGNOSTICS',
+                report: diagnosticReport,
+              })
+              .catch(() => {});
           }
           sendResponse(res);
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          recordFlightEvent('exception', 'uncaught_error', { error: errMsg.slice(0, 220) });
+          const crashRes = {
+            status: 'needs_human_click',
+            notes: `Stuck on page error: ${errMsg.slice(0, 200)}`,
+          };
+          const diagnosticReport = finalizeFlightRecorderReport(crashRes, msg.application);
           if (msg.application?.id) {
             await chrome.runtime.sendMessage({
               type: 'CONTENT_REPORT_STATUS',
               applicationId: msg.application.id,
               status: 'needs_human_click',
-              notes: `Stuck on page error: ${errMsg.slice(0, 200)}`,
+              notes: crashRes.notes,
               closeTab: false,
+              diagnosticReport,
             });
+          } else if (diagnosticReport) {
+            await chrome.runtime
+              .sendMessage({
+                type: 'CONTENT_SUBMIT_DIAGNOSTICS',
+                report: diagnosticReport,
+              })
+              .catch(() => {});
           }
           sendResponse({ status: 'needs_human_click', error: errMsg });
         }

@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "RP Companion",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Browser companion extension.",
-  "permissions": ["storage", "activeTab", "scripting", "tabs", "alarms"],
+  "permissions": ["storage", "activeTab", "scripting", "tabs", "alarms", "debugger"],
   "host_permissions": [
     "https://*/*",
     "http://localhost:8080/*",

@@ -1,11 +1,12 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.1.0';
+const EXTENSION_VERSION = '2.2.0';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_JOB_APPLY_ATTEMPTS = 3;
 const DAILY_PORTAL_APPLY_CAP = 9;
 const DAILY_COMPANY_APPLY_CAP = 4;
 const PER_JOB_WATCHDOG_MS = 115000;
+const DEBUGGER_IDLE_DETACH_MS = 16000;
 
 let autoScanCancelled = false;
 let currentAutoScanTabId = null;
@@ -15,6 +16,8 @@ const activeWorkers = new Map();
 const attemptedInCurrentBatch = new Set();
 const rateLimitedBucketsToday = new Set();
 const bucketNextAllowedAt = new Map();
+const attachedDebuggers = new Set();
+const debuggerDetachTimers = new Map();
 let dispatchTimer = null;
 
 function sleep(ms) {
@@ -23,6 +26,265 @@ function sleep(ms) {
 
 function randomBetween(minMs, maxMs) {
   return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+}
+
+function clearDebuggerStateForClosedTab(tabId) {
+  if (!tabId) return;
+  const t = debuggerDetachTimers.get(tabId);
+  if (t) {
+    clearTimeout(t);
+    debuggerDetachTimers.delete(tabId);
+  }
+  attachedDebuggers.delete(tabId);
+}
+
+if (chrome.debugger?.onDetach) {
+  chrome.debugger.onDetach.addListener((source) => {
+    if (source?.tabId) {
+      clearDebuggerStateForClosedTab(source.tabId);
+    }
+  });
+}
+
+function scheduleDebuggerIdleDetach(tabId, delayMs = DEBUGGER_IDLE_DETACH_MS) {
+  if (!tabId) return;
+  const prev = debuggerDetachTimers.get(tabId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    debuggerDetachTimers.delete(tabId);
+    void detachTabDebugger(tabId);
+  }, delayMs);
+  debuggerDetachTimers.set(tabId, timer);
+}
+
+async function detachTabDebugger(tabId) {
+  if (!tabId || !chrome.debugger) return;
+  const prev = debuggerDetachTimers.get(tabId);
+  if (prev) {
+    clearTimeout(prev);
+    debuggerDetachTimers.delete(tabId);
+  }
+  if (!attachedDebuggers.has(tabId)) return;
+  attachedDebuggers.delete(tabId);
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    // already detached or tab closed
+  }
+}
+
+async function detachAllDebuggers() {
+  const ids = Array.from(attachedDebuggers);
+  for (const id of ids) {
+    await detachTabDebugger(id);
+  }
+}
+
+async function ensureTabDebuggerAttached(tabId) {
+  if (!tabId || !chrome.debugger) return false;
+  scheduleDebuggerIdleDetach(tabId);
+  if (attachedDebuggers.has(tabId)) return true;
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    attachedDebuggers.add(tabId);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/already attached/i.test(msg)) {
+      attachedDebuggers.add(tabId);
+      return true;
+    }
+    return false;
+  }
+}
+
+async function performCdpTrustedClick(tabId, x, y, doubleClick = false) {
+  const cx = Math.round(Number(x));
+  const cy = Math.round(Number(y));
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 1 || cy < 1) return false;
+  const attached = await ensureTabDebuggerAttached(tabId);
+  if (!attached) return false;
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: cx,
+      y: cy,
+      button: 'none',
+      buttons: 0,
+    });
+    await sleep(30);
+    const clicks = doubleClick ? 2 : 1;
+    for (let c = 1; c <= clicks; c += 1) {
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 1,
+        clickCount: c,
+      });
+      await sleep(42);
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 0,
+        clickCount: c,
+      });
+      if (clicks > 1 && c < clicks) await sleep(40);
+    }
+    scheduleDebuggerIdleDetach(tabId);
+    return true;
+  } catch {
+    clearDebuggerStateForClosedTab(tabId);
+    return false;
+  }
+}
+
+async function performCdpTrustedType(
+  tabId,
+  { x, y, text, clearExisting = true, pressEnter = false, pressTab = false }
+) {
+  const str = String(text ?? '');
+  const attached = await ensureTabDebuggerAttached(tabId);
+  if (!attached) return false;
+  try {
+    const cx = Math.round(Number(x));
+    const cy = Math.round(Number(y));
+    if (Number.isFinite(cx) && Number.isFinite(cy) && cx >= 1 && cy >= 1) {
+      await performCdpTrustedClick(tabId, cx, cy, false);
+      await sleep(35);
+    }
+    if (clearExisting) {
+      await chrome.scripting
+        .executeScript({
+          target: { tabId },
+          func: () => {
+            const a = document.activeElement;
+            if (!a) return;
+            if (typeof a.select === 'function') {
+              a.select();
+            } else if (a.isContentEditable) {
+              try {
+                document.execCommand('selectAll', false, null);
+              } catch {
+                // ignore
+              }
+            }
+          },
+        })
+        .catch(() => {});
+      await sleep(20);
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        windowsVirtualKeyCode: 8,
+        nativeVirtualKeyCode: 8,
+        key: 'Backspace',
+        code: 'Backspace',
+      });
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        windowsVirtualKeyCode: 8,
+        nativeVirtualKeyCode: 8,
+        key: 'Backspace',
+        code: 'Backspace',
+      });
+      await sleep(25);
+    }
+    if (str.length > 0) {
+      await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text: str });
+      await sleep(30);
+    }
+    if (pressEnter) {
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+        key: 'Enter',
+        code: 'Enter',
+      });
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        windowsVirtualKeyCode: 13,
+        nativeVirtualKeyCode: 13,
+        key: 'Enter',
+        code: 'Enter',
+      });
+    }
+    if (pressTab) {
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        windowsVirtualKeyCode: 9,
+        nativeVirtualKeyCode: 9,
+        key: 'Tab',
+        code: 'Tab',
+      });
+      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        windowsVirtualKeyCode: 9,
+        nativeVirtualKeyCode: 9,
+        key: 'Tab',
+        code: 'Tab',
+      });
+    }
+    scheduleDebuggerIdleDetach(tabId);
+    return true;
+  } catch {
+    clearDebuggerStateForClosedTab(tabId);
+    return false;
+  }
+}
+
+async function captureActiveTabScreenshotIfVisible(tabId) {
+  if (!tabId) return '';
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    // Privacy & accuracy guard: ONLY capture screenshot if this target tab is currently visible/active in its browser window!
+    if (!tab || !tab.active || typeof tab.windowId !== 'number') return '';
+    if (isRolePilotTabUrl(tab.url || '')) return '';
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+      format: 'jpeg',
+      quality: 36,
+    });
+    return typeof dataUrl === 'string' && dataUrl.length <= 240000 ? dataUrl : '';
+  } catch {
+    return '';
+  }
+}
+
+async function uploadFlightRecorderDiagnostic(rawReport, tabId = null, worker = null) {
+  if (!rawReport || typeof rawReport !== 'object') return;
+  try {
+    const authInfo = await findRolePilotAuth();
+    if (!authInfo?.idToken || !authInfo?.appOrigin) return;
+
+    const screenshotDataUrl =
+      rawReport.outcomeStatus !== 'applied_form' && tabId
+        ? await captureActiveTabScreenshotIfVisible(tabId)
+        : '';
+
+    const payload = {
+      ...rawReport,
+      extensionVersion: EXTENSION_VERSION,
+      redirectChain:
+        Array.isArray(worker?.redirectChain) && worker.redirectChain.length > 0
+          ? worker.redirectChain
+          : rawReport.redirectChain || (rawReport.finalUrl ? [rawReport.finalUrl] : []),
+      ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
+    };
+
+    await fetch(`${authInfo.appOrigin}/api/extension/diagnostics`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authInfo.idToken}`,
+      },
+      body: JSON.stringify({ report: payload }),
+    });
+  } catch {
+    // non-fatal diagnostic upload
+  }
 }
 
 function computeHumanPortalCooldownMs(bucketKey = '') {
@@ -460,6 +722,29 @@ async function recordSuccessfulDailyApply(job, bucketKey) {
   await chrome.storage.local.set({ dailyApplyLedger: ledger });
 }
 
+async function captureWatchdogDiagnosticSnapshot(
+  worker,
+  failureCategory = 'watchdog_timeout',
+  summaryNotes = 'Timed out after 115s on portal.'
+) {
+  if (!worker || !worker.tabId) return;
+  try {
+    await ensureContentScriptReady(worker.tabId);
+    const snap = await chrome.tabs.sendMessage(worker.tabId, {
+      type: 'EXT_CAPTURE_DIAGNOSTICS',
+      manualSnapshot: false,
+      application: worker.application || null,
+      failureCategory,
+      summaryNotes,
+    });
+    if (snap?.report) {
+      await uploadFlightRecorderDiagnostic(snap.report, worker.tabId, worker);
+    }
+  } catch {
+    // best-effort snapshot before watchdog settles
+  }
+}
+
 function refreshWorkerWatchdog(worker) {
   if (!worker || worker.settled) return;
   if ((worker.redirectWatchdogResets || 0) >= 2) return;
@@ -467,12 +752,19 @@ function refreshWorkerWatchdog(worker) {
   if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
   worker.watchdogTimer = setTimeout(() => {
     if (!worker.settled) {
-      void finishWorkerAndAdvance(worker, {
-        status: 'needs_human_click',
-        notes: `Timed out after 115s on redirected career site (attempt ${worker.attemptNumber || 1}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
-        closeTab: false,
-        skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
-      });
+      void (async () => {
+        await captureWatchdogDiagnosticSnapshot(
+          worker,
+          'watchdog_timeout',
+          'Timed out after 115s on redirected career site.'
+        );
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: `Timed out after 115s on redirected career site (attempt ${worker.attemptNumber || 1}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+          closeTab: false,
+          skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
+        });
+      })();
     }
   }, PER_JOB_WATCHDOG_MS);
 }
@@ -486,6 +778,9 @@ async function finishWorkerAndAdvance(
 
   if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
   if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
+  if (worker.tabId) {
+    void detachTabDebugger(worker.tabId);
+  }
 
   activeWorkers.delete(worker.bucketKey);
   if (!worker.isManualRun) {
@@ -694,6 +989,7 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
     tabId: null,
     redirectedFromTabId: null,
     currentHost: extractHostKey(job.jobUrl),
+    redirectChain: job.jobUrl ? [String(job.jobUrl).split('#')[0].slice(0, 350)] : [],
     redirectWatchdogResets: 0,
     expectingChildTabUntil: 0,
     lastClickAt: 0,
@@ -709,11 +1005,18 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
   // Hard 115s watchdog so NO portal can ever block the queue (leaves 1 tab open with note)
   worker.watchdogTimer = setTimeout(() => {
     if (!worker.settled) {
-      void finishWorkerAndAdvance(worker, {
-        status: 'needs_human_click',
-        notes: `Timed out after 115s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
-        closeTab: false,
-      });
+      void (async () => {
+        await captureWatchdogDiagnosticSnapshot(
+          worker,
+          'watchdog_timeout',
+          `Timed out after 115s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}).`
+        );
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: `Timed out after 115s on portal (attempt ${nextAttemptNum}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+          closeTab: false,
+        });
+      })();
     }
   }, PER_JOB_WATCHDOG_MS);
 
@@ -767,20 +1070,40 @@ async function delegateAutofillToAtsIframe(tabId, application) {
         isTop: window === window.top,
         href: window.location.href,
         host: window.location.hostname.toLowerCase(),
+        formInputCount: document.querySelectorAll(
+          'input:not([type="hidden"]), textarea, select, [role="combobox"], [contenteditable="true"]'
+        ).length,
         controlCount: document.querySelectorAll('input, textarea, select, button').length,
       }),
     });
 
-    const atsFrame = (frameProbes || []).find(
-      (f) =>
-        f.result &&
-        !f.result.isTop &&
-        (/(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|recruitee\.com|applytojob\.com|darwinbox)/i.test(
-          f.result.host
-        ) ||
-          f.result.controlCount >= 3)
-    );
-    if (!atsFrame || typeof atsFrame.frameId !== 'number') return false;
+    const candidateFrames = (frameProbes || [])
+      .filter((f) => {
+        if (!f.result || f.result.isTop || typeof f.frameId !== 'number') return false;
+        const h = `${f.result.host || ''} ${f.result.href || ''}`.toLowerCase();
+        if (
+          /(recaptcha|hcaptcha|turnstile|challenges\.cloudflare|googletagmanager|doubleclick|googlesyndication|youtube\.com|vimeo\.com|facebook\.com|analytics|hotjar|intercom)/i.test(
+            h
+          )
+        ) {
+          return false;
+        }
+        return (
+          /(indeed\.com|greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com|smartrecruiters\.com|successfactors|sap\.com|icims\.com|taleo\.net|workable\.com|bamboohr\.com|recruitee\.com|applytojob\.com|darwinbox|personio|zohorecruit|freshteam)/i.test(
+            h
+          ) ||
+          f.result.formInputCount >= 2 ||
+          f.result.controlCount >= 3
+        );
+      })
+      .sort(
+        (a, b) =>
+          (b.result.formInputCount || 0) - (a.result.formInputCount || 0) ||
+          (b.result.controlCount || 0) - (a.result.controlCount || 0)
+      );
+
+    const atsFrame = candidateFrames[0];
+    if (!atsFrame) return false;
 
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [atsFrame.frameId] },
@@ -986,6 +1309,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   const tabUrl = String(tab?.url || '');
   if (!/^https?:\/\//i.test(tabUrl)) return;
 
+  if (!Array.isArray(worker.redirectChain)) worker.redirectChain = [];
+  const cleanStepUrl = tabUrl.split('#')[0].slice(0, 350);
+  if (
+    cleanStepUrl &&
+    worker.redirectChain[worker.redirectChain.length - 1] !== cleanStepUrl &&
+    worker.redirectChain.length < 12
+  ) {
+    worker.redirectChain.push(cleanStepUrl);
+  }
+
   const newHost = extractHostKey(tabUrl);
   if (
     newHost &&
@@ -1014,6 +1347,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   worker.phaseCount += 1;
 
   if (worker.sameUrlRetries > MAX_JOB_APPLY_ATTEMPTS || worker.phaseCount > 14) {
+    await captureWatchdogDiagnosticSnapshot(
+      worker,
+      'button_click_stalled',
+      `Tried ${MAX_JOB_APPLY_ATTEMPTS} times on this page without completing.`
+    );
     await finishWorkerAndAdvance(worker, {
       status: 'needs_human_click',
       notes: `Tried ${MAX_JOB_APPLY_ATTEMPTS} times on this page without completing — kept this 1 tab open for your action & moved on.`,
@@ -1080,12 +1418,19 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
   }
 
   const oldTabId = worker.tabId;
+  if (oldTabId) {
+    void detachTabDebugger(oldTabId);
+  }
   worker.redirectedFromTabId = oldTabId;
   worker.tabId = newTab.id;
   worker.expectingChildTabUntil = 0;
   worker.phaseCount = 0;
   worker.sameUrlRetries = 0;
   worker.lastTriggeredUrl = '';
+  if (!Array.isArray(worker.redirectChain)) worker.redirectChain = [];
+  if (initialUrl && /^https?:\/\//i.test(initialUrl) && worker.redirectChain.length < 12) {
+    worker.redirectChain.push(initialUrl.split('#')[0].slice(0, 350));
+  }
   const initHost = extractHostKey(initialUrl);
   if (initHost) worker.currentHost = initHost;
   refreshWorkerWatchdog(worker);
@@ -1129,6 +1474,8 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
 
 // Resume worker tab when Google OAuth popup closes, or advance cleanly if user closes worker tab
 chrome.tabs.onRemoved.addListener((tabId) => {
+  clearDebuggerStateForClosedTab(tabId);
+
   const ssoWorker = findWorkerByOauthPopupTabId(tabId);
   if (ssoWorker && !ssoWorker.settled) {
     ssoWorker.oauthPopupTabId = null;
@@ -1552,6 +1899,7 @@ async function stopAllParallelWorkers() {
   }
   activeWorkers.clear();
   attemptedInCurrentBatch.clear();
+  await detachAllDebuggers();
   await chrome.storage.local.set({
     batchRunning: false,
     batchMessage: 'Parallel Auto-Apply stopped.',
@@ -1862,6 +2210,45 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      if (msg?.type === 'CONTENT_CDP_TRUSTED_CLICK') {
+        const tabId = sender?.tab?.id;
+        if (!tabId) {
+          sendResponse({ ok: false, error: 'Missing sender tabId' });
+          return;
+        }
+        const ok = await performCdpTrustedClick(tabId, msg.x, msg.y, Boolean(msg.doubleClick));
+        sendResponse({ ok });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_CDP_TRUSTED_TYPE') {
+        const tabId = sender?.tab?.id;
+        if (!tabId) {
+          sendResponse({ ok: false, error: 'Missing sender tabId' });
+          return;
+        }
+        const ok = await performCdpTrustedType(tabId, {
+          x: msg.x,
+          y: msg.y,
+          text: msg.text,
+          clearExisting: msg.clearExisting !== false,
+          pressEnter: Boolean(msg.pressEnter),
+          pressTab: Boolean(msg.pressTab),
+        });
+        sendResponse({ ok });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_SUBMIT_DIAGNOSTICS') {
+        const tabId = sender?.tab?.id || null;
+        const worker =
+          (msg.report?.applicationId ? findWorkerByAppId(msg.report.applicationId) : null) ||
+          (tabId ? findWorkerByTabId(tabId) : null);
+        await uploadFlightRecorderDiagnostic(msg.report, tabId, worker);
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (msg?.type === 'CONTENT_DELEGATE_TO_IFRAME') {
         const tabId = sender?.tab?.id;
         const delegated = tabId
@@ -1870,6 +2257,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!delegated && msg.application?.id) {
           const worker = findWorkerByAppId(msg.application.id);
           if (worker) {
+            if (msg.diagnosticReport) {
+              msg.diagnosticReport.failureCategory = 'cross_origin_iframe_blocked';
+              await uploadFlightRecorderDiagnostic(msg.diagnosticReport, tabId, worker);
+            }
             await finishWorkerAndAdvance(worker, {
               status: 'needs_human_click',
               notes: 'Embedded portal iframe could not be accessed — tab left open.',
@@ -1885,6 +2276,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const worker =
           (msg.applicationId ? findWorkerByAppId(msg.applicationId) : null) ||
           (sender?.tab?.id ? findWorkerByTabId(sender.tab.id) : null);
+        if (msg.diagnosticReport) {
+          void uploadFlightRecorderDiagnostic(msg.diagnosticReport, sender?.tab?.id || null, worker);
+        }
         if (worker) {
           // Ignore stale reports from an old launcher tab (e.g. LinkedIn/Naukri) after worker moved to a child ATS popup tab!
           if (sender?.tab?.id && worker.tabId && sender.tab.id !== worker.tabId) {
@@ -1912,6 +2306,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               msg.notes || '',
               msg.missingQuestions || null
             );
+          }
+          if (sender?.tab?.id) {
+            void detachTabDebugger(sender.tab.id);
           }
           if (msg.closeTab && sender?.tab?.id) {
             setTimeout(async () => {
@@ -1957,6 +2354,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             tabId: activeTab.id,
             redirectedFromTabId: null,
             currentHost: extractHostKey(activeTab.url || ''),
+            redirectChain: activeTab.url ? [activeTab.url] : [],
             redirectWatchdogResets: 0,
             expectingChildTabUntil: 0,
             lastClickAt: 0,
@@ -1969,12 +2367,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           };
           manualWorker.watchdogTimer = setTimeout(() => {
             if (!manualWorker.settled) {
-              void finishWorkerAndAdvance(manualWorker, {
-                status: 'needs_human_click',
-                notes: 'Manual tab run timed out — left open.',
-                closeTab: false,
-                skipServerUpdate: !manualWorker.application?.id,
-              });
+              void (async () => {
+                await captureWatchdogDiagnosticSnapshot(manualWorker);
+                await finishWorkerAndAdvance(manualWorker, {
+                  status: 'needs_human_click',
+                  notes: 'Manual tab run timed out — left open.',
+                  closeTab: false,
+                  skipServerUpdate: !manualWorker.application?.id,
+                });
+              })();
             }
           }, PER_JOB_WATCHDOG_MS);
           activeWorkers.set(manualKey, manualWorker);
@@ -1987,6 +2388,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           manualFillOnly: false,
         });
         sendResponse({ ok: true, result });
+        return;
+      }
+
+      if (msg?.type === 'POPUP_CAPTURE_TAB_DIAGNOSTICS') {
+        const authInfo = await findRolePilotAuth();
+        if (!authInfo.idToken) {
+          throw new Error('Sign in on the web app tab first.');
+        }
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab?.id) throw new Error('No active browser tab found');
+        if (!/^https?:\/\//i.test(activeTab.url || '')) {
+          throw new Error('Switch to an http/https job or career tab first.');
+        }
+
+        await ensureContentScriptReady(activeTab.id);
+        const snapResp = await chrome.tabs.sendMessage(activeTab.id, {
+          type: 'EXT_CAPTURE_DIAGNOSTICS',
+          manualSnapshot: true,
+        });
+        if (!snapResp?.report) {
+          throw new Error('Failed to capture DOM snapshot from active tab.');
+        }
+        const worker = findWorkerByTabId(activeTab.id);
+        await uploadFlightRecorderDiagnostic(snapResp.report, activeTab.id, worker);
+        sendResponse({ ok: true });
         return;
       }
 
