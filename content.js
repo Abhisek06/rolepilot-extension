@@ -1,6 +1,6 @@
-// Companion Content Script v2.3.1
-if (!window.__ROLEPILOT_CONTENT_V231__) {
-  window.__ROLEPILOT_CONTENT_V231__ = true;
+// Companion Content Script v2.3.2
+if (!window.__ROLEPILOT_CONTENT_V232__) {
+  window.__ROLEPILOT_CONTENT_V232__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -6378,7 +6378,33 @@ if (!window.__ROLEPILOT_CONTENT_V231__) {
     return { isLoginGate: false, reason: '' };
   }
 
-  async function attemptAutomaticGoogleSsoLogin(application) {
+  function isGoogleSignInElement(el) {
+    if (!el || isCompetingSsoBtn(el)) return false;
+    const matched = findGoogleSsoButtonOnPage(document);
+    if (matched && (el === matched || el.contains?.(matched) || matched.contains?.(el))) {
+      return true;
+    }
+    const probe = [
+      ...extractCleanButtonTexts(el),
+      el.getAttribute?.('aria-label') || '',
+      el.getAttribute?.('title') || '',
+      el.getAttribute?.('href') || '',
+      el.getAttribute?.('data-provider') || '',
+      el.getAttribute?.('data-idp') || '',
+      el.getAttribute?.('data-test-id') || '',
+      el.getAttribute?.('data-testid') || '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return (
+      /\b(google|google_auth|google_login|accounts\.google\.com)\b/.test(probe) &&
+      !/\b(google\s+maps|google\s+play|play\s+store|google\s+drive|google\s+docs|google\s+scholar|google\s+cloud|translate|recaptcha)\b/.test(
+        probe
+      )
+    );
+  }
+
+  async function attemptAutomaticGoogleSsoLogin(application, explicitBtn = null) {
     const hostKey = `rp_google_sso_ts::${application?.id || 'manual'}::${window.location.hostname.toLowerCase()}`;
     try {
       const prevTs = Number(sessionStorage.getItem(hostKey) || '0');
@@ -6389,7 +6415,7 @@ if (!window.__ROLEPILOT_CONTENT_V231__) {
       // ignore storage errors
     }
 
-    let ssoBtn = findGoogleSsoButtonOnPage(document);
+    let ssoBtn = explicitBtn || findGoogleSsoButtonOnPage(document);
     if (!ssoBtn) return { attempted: false };
 
     if (ssoBtn.tagName === 'IFRAME') {
@@ -6966,7 +6992,12 @@ if (!window.__ROLEPILOT_CONTENT_V231__) {
           aiFind.buttonMap.has(aiFind.analysis.targetButtonId)
         ) {
           const pickedEl = aiFind.buttonMap.get(aiFind.analysis.targetButtonId);
-          if (pickedEl && isCompetingSsoBtn(pickedEl)) {
+          if (pickedEl && isGoogleSignInElement(pickedEl)) {
+            const ssoAiA = await attemptAutomaticGoogleSsoLogin(application, pickedEl);
+            if (ssoAiA.attempted) {
+              return { status: ssoAiA.status };
+            }
+          } else if (pickedEl && isCompetingSsoBtn(pickedEl)) {
             const ssoOverride = await attemptAutomaticGoogleSsoLogin(application);
             if (ssoOverride.attempted) {
               return { status: ssoOverride.status };
@@ -7439,7 +7470,12 @@ if (!window.__ROLEPILOT_CONTENT_V231__) {
           aiBtn.buttonMap.has(aiBtn.analysis.targetButtonId)
         ) {
           const picked = aiBtn.buttonMap.get(aiBtn.analysis.targetButtonId);
-          if (picked && !isCompetingSsoBtn(picked)) {
+          if (picked && isGoogleSignInElement(picked)) {
+            const ssoAiB = await attemptAutomaticGoogleSsoLogin(application, picked);
+            if (ssoAiB.attempted) {
+              return { status: ssoAiB.status };
+            }
+          } else if (picked && !isCompetingSsoBtn(picked)) {
             const pickedText = extractCleanButtonTexts(picked).join(' ').toLowerCase();
             if (
               aiBtn.analysis.buttonIntent === 'submit' ||
@@ -8508,7 +8544,7 @@ if (!window.__ROLEPILOT_CONTENT_V231__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.3.1' });
+      sendResponse({ ready: true, version: '2.3.2' });
       return false;
     }
 

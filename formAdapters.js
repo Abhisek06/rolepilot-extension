@@ -561,13 +561,16 @@
         return el;
       }
 
-      // Social login row where button simply says "Google" (or has a Google logo image + "Google")
+      // Social login row where button simply says "Google" (with an SVG/image icon, auth ancestor, or sibling SSO buttons on page)
       const hasGoogleIcon = Boolean(
-        el.querySelector?.('img[alt*="google" i], img[src*="google" i], svg[aria-label*="google" i], [class*="google" i]')
+        el.querySelector?.(
+          'img[alt*="google" i], img[src*="google" i], svg[aria-label*="google" i], [class*="google" i], svg path[fill*="#4285" i], svg path[fill*="#EA43" i], svg, img'
+        )
       );
       if (
         texts.some((t) => googleExactShort.test(t.trim())) &&
         (hasGoogleIcon ||
+          nodes.some((other) => other !== el && isElementVisible(other) && isCompetingNonGoogleSsoButton(other, extractTextsFn)) ||
           Boolean(
             el.closest?.(
               '[class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="signup" i], [class*="auth" i], [class*="sso" i], [class*="social" i], [class*="ef-" i], [role="dialog"], [aria-modal="true"], .modal, form'
