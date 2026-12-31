@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.0';
+const EXTENSION_VERSION = '2.3.1';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -803,6 +803,9 @@ async function finishWorkerAndAdvance(
   if (worker.tabId) {
     void detachTabDebugger(worker.tabId);
   }
+  if (worker.oauthPopupTabId) {
+    void detachTabDebugger(worker.oauthPopupTabId);
+  }
 
   activeWorkers.delete(worker.bucketKey);
   if (!worker.isManualRun) {
@@ -849,12 +852,23 @@ async function finishWorkerAndAdvance(
     await reportApplicationStatus(worker.application.id, status, notes, missingQuestions);
   }
 
-  if (closeTab && worker.tabId) {
+  if (closeTab && (worker.tabId || worker.oauthPopupTabId)) {
+    const tA = worker.tabId;
+    const tB = worker.oauthPopupTabId;
     setTimeout(async () => {
-      try {
-        await chrome.tabs.remove(worker.tabId);
-      } catch {
-        // tab already closed
+      if (tB) {
+        try {
+          await chrome.tabs.remove(tB);
+        } catch {
+          // already closed
+        }
+      }
+      if (tA) {
+        try {
+          await chrome.tabs.remove(tA);
+        } catch {
+          // tab already closed
+        }
       }
     }, 1500);
   }
@@ -1295,15 +1309,87 @@ function isGoogleOauthUrl(rawUrl = '') {
   );
 }
 
-// Track same-tab navigations, cross-site redirects & Google OAuth popups while capping same-URL retries strictly at 3!
+function isIntermediateOauthHopUrl(rawUrl = '') {
+  const u = String(rawUrl || '').toLowerCase();
+  if (!u || !/^https?:\/\//.test(u)) return true;
+  if (isGoogleOauthUrl(u)) return true;
+  return (
+    u.includes('accounts.youtube.com') ||
+    /\/(oauth2?|auth\/|callback|sso\/|career_signup\/|login_callback|signin-google|auth0|cognito|okta)\b/.test(
+      u
+    ) ||
+    /[?&](code|state|id_token|access_token|oauth_token)=/.test(u)
+  );
+}
+
+async function resumeParentWorkerAfterGoogleSso(ssoWorker) {
+  if (!ssoWorker || ssoWorker.settled || !ssoWorker.tabId) return;
+  ssoWorker.oauthPopupTabId = null;
+  ssoWorker.expectingGoogleSsoUntil = 0;
+  ssoWorker.sameUrlRetries = 0;
+  ssoWorker.phaseCount = 0;
+  ssoWorker.lastTriggeredUrl = '';
+  refreshWorkerWatchdog(ssoWorker);
+
+  await sleep(2200);
+  if (ssoWorker.settled || !ssoWorker.tabId) return;
+
+  const parentTab = await chrome.tabs.get(ssoWorker.tabId).catch(() => null);
+  if (!parentTab) return;
+  if (parentTab.status === 'loading') {
+    // Parent career tab is already reloading/navigating after receiving OAuth postMessage — onUpdated will trigger autofill!
+    return;
+  }
+
+  try {
+    await ensureContentScriptReady(ssoWorker.tabId);
+    let inspectRes = await chrome.tabs.sendMessage(ssoWorker.tabId, {
+      type: 'EXT_INSPECT_POST_SSO_TAB',
+    });
+    if (inspectRes?.activeApplyRunInProgress) {
+      return;
+    }
+    if (inspectRes?.isLoginGate && !ssoWorker.reloadedAfterSso) {
+      // Allow SPA XHR token exchange 1.5s more before reloading the career tab with fresh session cookies
+      await sleep(1500);
+      if (ssoWorker.settled || !ssoWorker.tabId) return;
+      const recheckTab = await chrome.tabs.get(ssoWorker.tabId).catch(() => null);
+      if (!recheckTab || recheckTab.status === 'loading') return;
+      inspectRes = await chrome.tabs
+        .sendMessage(ssoWorker.tabId, { type: 'EXT_INSPECT_POST_SSO_TAB' })
+        .catch(() => null);
+      if (inspectRes?.activeApplyRunInProgress) return;
+      if (inspectRes?.isLoginGate) {
+        ssoWorker.reloadedAfterSso = true;
+        await chrome.tabs.reload(ssoWorker.tabId);
+        return;
+      }
+    }
+  } catch {
+    // fallback to direct trigger
+  }
+
+  triggerAutofillOnWorkerTab(ssoWorker);
+}
+
+// Track same-tab navigations, cross-site redirects & Google OAuth tabs/popups while capping same-URL retries strictly at 3!
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  const earlyPopupWorker = findWorkerByOauthPopupTabId(tabId);
+  if (earlyPopupWorker && !earlyPopupWorker.settled) {
+    const livePopupUrl = String(info.url || tab?.url || '');
+    if (isGoogleOauthUrl(livePopupUrl)) {
+      earlyPopupWorker.sawGoogleOauthHop = true;
+    }
+  }
+
   if (info.status !== 'complete') return;
 
-  // 1. Is this an active Google OAuth popup window opened by one of our workers?
+  // 1. Is this an active Google OAuth child tab or popup window opened by one of our workers?
   const popupWorker = findWorkerByOauthPopupTabId(tabId);
   if (popupWorker && !popupWorker.settled) {
     const popupUrl = String(tab?.url || '');
     if (popupUrl.includes('accounts.google.com')) {
+      popupWorker.sawGoogleOauthHop = true;
       try {
         const state = await getStoredState();
         const preferredEmail = state.profile?.email || state.userEmail || '';
@@ -1312,15 +1398,116 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
           type: 'EXT_GOOGLE_OAUTH_ASSIST',
           email: preferredEmail,
         });
+        void detachTabDebugger(tabId);
         if (assistRes?.reason === 'human_verification_needed') {
           await finishWorkerAndAdvance(popupWorker, {
             status: 'needs_human_click',
-            notes: 'Google Sign-In verification required once in open popup — tab kept open.',
+            notes: 'Google Sign-In verification required once in open tab — tabs kept open.',
             closeTab: false,
           });
         }
       } catch {
-        // ignore transient redirect during OAuth handshake
+        void detachTabDebugger(tabId);
+      }
+      return;
+    }
+
+    // If the Google OAuth tab already visited Google OAuth and finished loading a post-OAuth URL:
+    if (popupWorker.sawGoogleOauthHop && /^https?:\/\//i.test(popupUrl)) {
+      if (!isIntermediateOauthHopUrl(popupUrl)) {
+        // Landed on a clean career/application URL instead of auto-closing! Wait 2.4s to see if window.close() fires first
+        setTimeout(async () => {
+          if (popupWorker.settled || popupWorker.oauthPopupTabId !== tabId) return;
+          const stillTab = await chrome.tabs.get(tabId).catch(() => null);
+          if (!stillTab || stillTab.status !== 'complete') return;
+          const stillUrl = String(stillTab.url || '');
+          if (stillUrl.includes('accounts.google.com')) return;
+
+          let inspectB = null;
+          try {
+            await ensureContentScriptReady(tabId);
+            inspectB = await chrome.tabs.sendMessage(tabId, {
+              type: 'EXT_INSPECT_POST_SSO_TAB',
+            });
+          } catch {
+            // ignore
+          }
+
+          if (popupWorker.settled || popupWorker.oauthPopupTabId !== tabId) return;
+
+          const looksLikeLiveCareerPage =
+            !inspectB?.isLoginGate &&
+            (Boolean(inspectB?.hasGenuineForm) ||
+              Boolean(inspectB?.hasApplyTrigger) ||
+              Number(inspectB?.inputCount || 0) >= 1 ||
+              /\/(careers|jobs?|apply|application|position|requisition)\b/i.test(stillUrl));
+
+          if (looksLikeLiveCareerPage) {
+            // The new tab itself redirected into the logged-in application form! Promote it to worker.tabId and close the old unauthenticated tab
+            const oldParentTabId = popupWorker.tabId;
+            if (oldParentTabId) void detachTabDebugger(oldParentTabId);
+            popupWorker.oauthPopupTabId = null;
+            popupWorker.expectingGoogleSsoUntil = 0;
+            popupWorker.redirectedFromTabId = oldParentTabId;
+            popupWorker.tabId = tabId;
+            const h = extractHostKey(stillUrl);
+            if (h) popupWorker.currentHost = h;
+            popupWorker.phaseCount = 1;
+            popupWorker.sameUrlRetries = 1;
+            popupWorker.lastTriggeredUrl = normalizeUrlForTabMatch(stillUrl);
+            refreshWorkerWatchdog(popupWorker);
+            triggerAutofillOnWorkerTab(popupWorker);
+
+            if (oldParentTabId && oldParentTabId !== tabId) {
+              setTimeout(async () => {
+                try {
+                  await chrome.tabs.remove(oldParentTabId);
+                } catch {
+                  // ignore
+                }
+              }, 1200);
+            }
+          } else if (!inspectB?.hasPassword && !inspectB?.hasCaptchaOrOtp) {
+            // Dead-end "Login complete, you may close this window" page -> close it so onRemoved resumes the original career tab!
+            try {
+              await chrome.tabs.remove(tabId);
+            } catch {
+              // ignore
+            }
+          }
+        }, 2400);
+      } else {
+        // Intermediate OAuth callback URL (e.g. /api/career_signup/google_auth?code=...): if it fails to auto-close after 5.5s, close it cleanly so parent tab resumes
+        setTimeout(async () => {
+          if (popupWorker.settled || popupWorker.oauthPopupTabId !== tabId) return;
+          const stillCbTab = await chrome.tabs.get(tabId).catch(() => null);
+          if (!stillCbTab || stillCbTab.status !== 'complete') return;
+          const cbUrl = String(stillCbTab.url || '');
+          if (cbUrl.includes('accounts.google.com')) return;
+
+          let inspectCb = null;
+          try {
+            await ensureContentScriptReady(tabId);
+            inspectCb = await chrome.tabs.sendMessage(tabId, {
+              type: 'EXT_INSPECT_POST_SSO_TAB',
+            });
+          } catch {
+            // ignore
+          }
+          if (
+            !popupWorker.settled &&
+            popupWorker.oauthPopupTabId === tabId &&
+            !inspectCb?.hasPassword &&
+            !inspectCb?.hasCaptchaOrOtp &&
+            !inspectCb?.hasGenuineForm
+          ) {
+            try {
+              await chrome.tabs.remove(tabId);
+            } catch {
+              // ignore
+            }
+          }
+        }, 5500);
       }
     }
     return;
@@ -1387,7 +1574,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   triggerAutofillOnWorkerTab(worker);
 });
 
-// Track child tabs/popups: keep worker on job tab when a Google OAuth popup opens, or transfer worker when an external company career/ATS tab opens (including rel="noopener" tabs)!
+// Track child tabs/popups: keep worker on original career tab whenever Google OAuth opens (whether as a popup window OR a normal new tab!), or transfer worker when an external company career/ATS tab opens!
 chrome.tabs.onCreated.addListener(async (newTab) => {
   if (!newTab.id) return;
   if (activeAutoScanTabIds.has(newTab.id) || findWorkerByTabId(newTab.id)) return;
@@ -1413,7 +1600,10 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
     let bestCandidate = null;
     for (const w of activeWorkers.values()) {
       if (w.settled) continue;
-      if (now < Number(w.expectingChildTabUntil || 0)) {
+      if (
+        now < Number(w.expectingGoogleSsoUntil || 0) ||
+        now < Number(w.expectingChildTabUntil || 0)
+      ) {
         if (!bestCandidate || Number(w.lastClickAt || 0) > Number(bestCandidate.lastClickAt || 0)) {
           bestCandidate = w;
         }
@@ -1424,20 +1614,13 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
 
   if (!worker || worker.settled) return;
 
-  let isPopupWindow = false;
-  if (typeof newTab.windowId === 'number') {
-    try {
-      const win = await chrome.windows.get(newTab.windowId);
-      isPopupWindow = win?.type === 'popup';
-    } catch {
-      // ignore
-    }
-  }
-
   const expectingSso = Date.now() < Number(worker.expectingGoogleSsoUntil || 0);
-  if (isGoogleOauthUrl(initialUrl) || (isPopupWindow && expectingSso)) {
-    // Google SSO popup! Do NOT close or replace worker.tabId — assist inside popup & resume worker.tabId when popup closes!
+  if (expectingSso || isGoogleOauthUrl(initialUrl)) {
+    // Google SSO tab or popup window! NEVER close or replace worker.tabId (the original career tab) because OAuth needs window.opener alive!
     worker.oauthPopupTabId = newTab.id;
+    worker.sawGoogleOauthHop = isGoogleOauthUrl(initialUrl);
+    worker.expectingChildTabUntil = 0;
+    refreshWorkerWatchdog(worker);
     return;
   }
 
@@ -1496,20 +1679,13 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
   }
 });
 
-// Resume worker tab when Google OAuth popup closes, or advance cleanly if user closes worker tab
+// Resume original career tab when Google OAuth tab/popup closes, or advance cleanly if user closes worker tab
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearDebuggerStateForClosedTab(tabId);
 
   const ssoWorker = findWorkerByOauthPopupTabId(tabId);
   if (ssoWorker && !ssoWorker.settled) {
-    ssoWorker.oauthPopupTabId = null;
-    ssoWorker.expectingGoogleSsoUntil = 0;
-    ssoWorker.sameUrlRetries = 0;
-    setTimeout(() => {
-      if (!ssoWorker.settled && ssoWorker.tabId) {
-        triggerAutofillOnWorkerTab(ssoWorker);
-      }
-    }, 1500);
+    void resumeParentWorkerAfterGoogleSso(ssoWorker);
     return;
   }
 
@@ -2344,7 +2520,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           (sender?.tab?.id ? findWorkerByTabId(sender.tab.id) : null);
         if (worker && !worker.settled) {
           worker.expectingGoogleSsoUntil = Date.now() + 45000;
+          worker.reloadedAfterSso = false;
+          worker.lastClickAt = Date.now();
           worker.sameUrlRetries = 0;
+          refreshWorkerWatchdog(worker);
         }
         sendResponse({ ok: true });
         return;

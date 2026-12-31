@@ -1,6 +1,6 @@
-// Companion Content Script v2.3.0
-if (!window.__ROLEPILOT_CONTENT_V230__) {
-  window.__ROLEPILOT_CONTENT_V230__ = true;
+// Companion Content Script v2.3.1
+if (!window.__ROLEPILOT_CONTENT_V231__) {
+  window.__ROLEPILOT_CONTENT_V231__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -6382,7 +6382,7 @@ if (!window.__ROLEPILOT_CONTENT_V230__) {
     const hostKey = `rp_google_sso_ts::${application?.id || 'manual'}::${window.location.hostname.toLowerCase()}`;
     try {
       const prevTs = Number(sessionStorage.getItem(hostKey) || '0');
-      if (prevTs && Date.now() - prevTs < 25000) {
+      if (prevTs && Date.now() - prevTs < 60000) {
         return { attempted: false };
       }
     } catch {
@@ -6407,7 +6407,7 @@ if (!window.__ROLEPILOT_CONTENT_V230__) {
       // ignore
     }
 
-    // Do not count the Google SSO login step against the 3-attempt document cap if SSO uses a popup window!
+    // Do not count the Google SSO login step against the 3-attempt document cap if SSO uses a child tab or popup!
     try {
       const attemptKey = `${application?.id || 'manual'}::${window.location.href.split('#')[0]}`;
       if (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__?.[attemptKey] > 0) {
@@ -6417,7 +6417,6 @@ if (!window.__ROLEPILOT_CONTENT_V230__) {
       // ignore
     }
 
-    await notifyBackgroundExpectingNavigation(application);
     try {
       await chrome.runtime.sendMessage({
         type: 'CONTENT_STARTING_GOOGLE_SSO',
@@ -6428,14 +6427,17 @@ if (!window.__ROLEPILOT_CONTENT_V230__) {
     }
 
     const btnLabel = (extractCleanButtonTexts(ssoBtn)[0] || 'Continue with Google').slice(0, 44);
-    showBanner(`Login required — automatically clicking "${btnLabel}"...`, 'green');
+    showBanner(
+      `Login required — automatically clicking "${btnLabel}" (keeping this job tab open)...`,
+      'green'
+    );
     await humanPause(650, 1250);
     recordFlightEvent('auth', 'clicking_google_sso', {
       label: btnLabel,
       host: window.location.hostname.toLowerCase(),
     });
     await dispatchTrustedOrHumanClick(ssoBtn, `google_sso:${btnLabel}`);
-    await sleep(2800);
+    await sleep(1200);
 
     return { attempted: true, status: 'awaiting_google_sso' };
   }
@@ -8506,7 +8508,30 @@ if (!window.__ROLEPILOT_CONTENT_V230__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.3.0' });
+      sendResponse({ ready: true, version: '2.3.1' });
+      return false;
+    }
+
+    if (msg?.type === 'EXT_INSPECT_POST_SSO_TAB') {
+      try {
+        const loginCheck = detectPortalLoginGate(document);
+        const hasPassword = queryAllDeep(document, 'input[type="password"]').some((p) =>
+          isElementVisible(p)
+        );
+        sendResponse({
+          ok: true,
+          url: window.location.href,
+          activeApplyRunInProgress,
+          isLoginGate: Boolean(loginCheck?.isLoginGate),
+          hasGenuineForm: hasGenuineApplicationFormOnScreen(),
+          hasApplyTrigger: Boolean(findInitialApplyTrigger()),
+          inputCount: countVisibleFormInputs(document),
+          hasPassword,
+          hasCaptchaOrOtp: Boolean(detectCaptchaOrOtpGate()),
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
       return false;
     }
 
