@@ -76,26 +76,36 @@
       minInputsForForm: 0, // Resume & Review steps on LinkedIn Easy Apply can have 0 editable text inputs!
       requiresTypeaheadClick: true,
       modalSelectors:
-        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [data-test-modal][role="dialog"], .artdeco-modal[role="dialog"]',
+        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], [data-test-modal][role="dialog"], .artdeco-modal[role="dialog"], dialog[open]',
       isGenuineModal: (modalEl) => {
         const cls = `${modalEl.className || ''} ${modalEl.getAttribute('data-test-modal-id') || ''}`;
         if (/easy-apply/i.test(cls)) return true;
         if (modalEl.querySelector('.jobs-easy-apply-content, [data-easy-apply-next-button]')) {
           return true;
         }
-        const heading = (
-          modalEl.querySelector('h1, h2, h3, [id*="jobs-apply-header" i]')?.textContent || ''
-        ).trim();
-        return /\b(apply\s+to|contact\s+info|resume|additional\s+questions|work\s+authorization|review\s+your\s+application|screening\s+questions)\b/i.test(
-          heading
+        const headings = Array.from(
+          modalEl.querySelectorAll('h1, h2, h3, h4, [role="heading"], [id*="jobs-apply-header" i]')
+        )
+          .map((n) => (n.textContent || '').trim())
+          .filter(Boolean)
+          .join(' | ');
+        const textSample = `${headings} ${(modalEl.innerText || modalEl.textContent || '').slice(0, 700)}`;
+        if (
+          /\b(save\s+this\s+application\?|discard\s+application)\b/i.test(textSample) &&
+          !/\b(\d+\s*\/\s*\d+\s*pages?|contact\s+info|review\s+your\s+application)\b/i.test(textSample)
+        ) {
+          return false;
+        }
+        return /\b(apply\s+to\s+\S|\d+\s*\/\s*\d+\s*pages?|contact\s+info|resume|additional\s+questions|work\s+authorization|review\s+your\s+application|screening\s+questions|submit\s+application)\b/i.test(
+          textSample
         );
       },
       nextButtonSelectors:
-        'button[aria-label*="Continue to next step" i], button[data-easy-apply-next-button], button[data-live-test-easy-apply-next-button], button[aria-label*="Review your application" i], button[data-live-test-easy-apply-review-button], footer button.artdeco-button--primary',
+        'button[aria-label*="Continue to next step" i], button[data-easy-apply-next-button], button[data-live-test-easy-apply-next-button], button[aria-label*="Review your application" i], button[data-live-test-easy-apply-review-button], footer button.artdeco-button--primary, dialog[open] footer button',
       submitButtonSelectors:
         'button[aria-label*="Submit application" i], button[data-live-test-easy-apply-submit-button]',
       errorSelectors:
-        '.artdeco-inline-feedback--error, [data-test-form-element-error-messages], .fb-dash-form-element__error-field, [id*="-error"].artdeco-inline-feedback',
+        '.artdeco-inline-feedback--error, [data-test-form-element-error-messages], .fb-dash-form-element__error-field, [id*="-error"].artdeco-inline-feedback, dialog[open] [role="alert"]',
       googleSsoSelectors:
         'button[aria-label*="Continue with Google" i], [id*="google" i][role="button"], iframe[src*="accounts.google.com/gsi/button"]',
     },

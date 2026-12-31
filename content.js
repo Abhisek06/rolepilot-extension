@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.4
-if (!window.__ROLEPILOT_CONTENT_V234__) {
-  const CONTENT_SCRIPT_VER = '2.3.4';
-  window.__ROLEPILOT_CONTENT_V234__ = true;
+// Companion Content Script v2.3.5
+if (!window.__ROLEPILOT_CONTENT_V235__) {
+  const CONTENT_SCRIPT_VER = '2.3.5';
+  window.__ROLEPILOT_CONTENT_V235__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -1449,7 +1449,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
   function detectPositiveSubmissionConfirmation(beforeUrl = '', beforeInputCount = 0) {
     const shadowDialogsText = queryAllDeep(
       document,
-      '[role="dialog"], [aria-modal="true"], .artdeco-modal'
+      'dialog[open], [role="dialog"], [aria-modal="true"], .artdeco-modal'
     )
       .filter((d) => isElementVisible(d))
       .map((d) => d.innerText || d.textContent || '')
@@ -1500,7 +1500,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     if (host.includes('linkedin.com')) {
       const liApplied = queryAllDeep(
         document,
-        '.jobs-s-apply .artdeco-inline-feedback--success, .jobs-unified-top-card .artdeco-inline-feedback--success, [data-test-modal-id="easy-apply-modal"] h2, [data-test-modal-id="easy-apply-modal"] h3, .artdeco-modal h2, .artdeco-modal h3, [role="dialog"] h2, [role="dialog"] h3'
+        '.jobs-s-apply .artdeco-inline-feedback--success, .jobs-unified-top-card .artdeco-inline-feedback--success, [data-test-modal-id="easy-apply-modal"] h2, [data-test-modal-id="easy-apply-modal"] h3, .artdeco-modal h2, .artdeco-modal h3, [role="dialog"] h2, [role="dialog"] h3, dialog[open] h1, dialog[open] h2, dialog[open] h3, dialog[open] [role="heading"]'
       ).some(
         (el) =>
           isElementVisible(el) &&
@@ -1629,7 +1629,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       root !== document &&
       Boolean(
         root.matches?.(
-          '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, [data-automation-id="applyModal"]'
+          'dialog[open], dialog, [role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, [data-automation-id="applyModal"]'
         )
       );
     const searchScope =
@@ -1657,7 +1657,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
         if (
           footerEl &&
           !footerEl.closest?.(
-            '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
+            'dialog[open], dialog, [role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
           )
         ) {
           continue;
@@ -1700,7 +1700,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
         if (nearMainHeading) priority += 45;
         if (el.tagName === 'BUTTON' || el.tagName === 'INPUT') priority += 30;
         if ((el.getAttribute?.('type') || '').toLowerCase() === 'submit') priority += 50;
-        if (/^(edit|change|remove|delete|cancel|back|save|share)$/i.test(text)) priority -= 40;
+        if (/^(edit|change|remove|delete|cancel|back|dismiss|save|share)$/i.test(text)) priority -= 40;
         return { el, text, priority, idx, docTopPx, nearMainHeading };
       })
       .filter(
@@ -1735,7 +1735,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
 
     const modals = queryAllDeep(
       document,
-      '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .artdeco-modal, .modal, [class*="modal" i], [class*="popup" i]'
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], .artdeco-modal, .modal, [class*="modal" i], [class*="popup" i]'
     ).filter((m) => isElementVisible(m));
     const modalText = modals
       .map((m) => (m.innerText || '').replace(/\s+/g, ' ').trim())
@@ -2092,7 +2092,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     ) {
       return false;
     }
-    return /\b(consent|privacy\s*policy|privacy\s*notice|data\s*privacy|data\s*protection|data\s*processing|process\s*my\s*(personal\s*)?data|store\s*my\s*(personal\s*)?data|retain\s*my\s*data|gdpr|terms\s*(and|&)\s*conditions|terms\s*of\s*(use|service)|acknowledge|i\s*agree|do\s*you\s*agree|hereby\s*(declare|certify|confirm|authorize)|information\s*(provided\s*)?is\s*(true|accurate|correct)|background\s*(verification|check)\s*consent|receive\s*(updates|communications)\s*about\s*(my|your)\s*application)\b/i.test(
+    return /\b(consent|privacy\s*policy|privacy\s*notice|data\s*privacy|data\s*protection|data\s*processing|data\s*transfer|process\s*my\s*(personal\s*)?data|store\s*my\s*(personal\s*)?data|retain\s*my\s*data|gdpr|terms\s*(and|&)\s*conditions|terms\s*of\s*(use|service)|acknowledg(e|ment|ement)|i\s*agree|do\s*you\s*agree|hereby\s*(declare|certify|confirm|authorize)|information\s*(provided\s*)?is\s*(true|accurate|correct)|background\s*(verification|check)\s*consent|receive\s*(updates|communications)\s*about\s*(my|your)\s*application)\b/i.test(
       q
     );
   }
@@ -2100,9 +2100,9 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
   function pickAffirmativeOption(options = []) {
     if (!Array.isArray(options) || options.length === 0) return null;
     const affirmativePatterns = [
-      /^(yes|i agree|agree|i consent|consent|accept|i accept|acknowledge|i acknowledge|confirm|i confirm|true)$/i,
+      /^(yes|i agree|agree|i consent|consent|accept|i accept|acknowledge|acknowledged|i acknowledge|confirm|i confirm|true)$/i,
       /^(yes\b|i\s+(hereby\s+)?(agree|consent|accept|acknowledge|confirm|authorize)\b)/i,
-      /\b(i agree|i consent|yes,\s*i|accept|acknowledge)\b/i,
+      /\b(i agree|i consent|yes,\s*i|accept|acknowledg(e|ed|ment))\b/i,
     ];
     for (const pat of affirmativePatterns) {
       const hit = options.find(
@@ -3011,14 +3011,17 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     if (!el) return false;
     if (
       el.closest?.(
-        '.jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal[role="dialog"], [data-automation-id="applyModal"], [data-automation-id="applyFlowPage"], [class*="apply-modal" i], [class*="applyModal" i], [class*="ia-SmartApply" i], [class*="ia-BasePage" i], form[action*="apply" i], form[id*="apply" i], form[id*="application" i], #application_form, #application-form, form[data-ui="application-form"], oc-application-form, .chatbot_DrawerContentWrapper'
+        'dialog[open], .jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal[role="dialog"], [data-automation-id="applyModal"], [data-automation-id="applyFlowPage"], [class*="apply-modal" i], [class*="applyModal" i], [class*="ia-SmartApply" i], [class*="ia-BasePage" i], form[action*="apply" i], form[id*="apply" i], form[id*="application" i], #application_form, #application-form, form[data-ui="application-form"], oc-application-form, .chatbot_DrawerContentWrapper'
       )
     ) {
       return true;
     }
     const rootNode = el.getRootNode?.();
     if (rootNode && rootNode !== document && rootNode.host) {
-      if (rootNode.host.id === 'interop-outlet' && el.closest?.('[role="dialog"], .artdeco-modal')) {
+      if (
+        rootNode.host.id === 'interop-outlet' &&
+        el.closest?.('dialog[open], dialog, [role="dialog"], .artdeco-modal')
+      ) {
         return true;
       }
       if (/^(oc-application-form)$/i.test(rootNode.host.tagName || '')) {
@@ -3052,7 +3055,9 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       const footerEl = el.closest?.('footer, [role="contentinfo"]');
       if (
         footerEl &&
-        !footerEl.closest?.('[role="dialog"], [aria-modal="true"], .artdeco-modal, .modal, form')
+        !footerEl.closest?.(
+          'dialog[open], dialog, [role="dialog"], [aria-modal="true"], .artdeco-modal, .modal, form'
+        )
       ) {
         return true;
       }
@@ -3265,7 +3270,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     if (!el || el === document || el === document.body) return false;
     return Boolean(
       el.matches?.(
-        '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal, .modal-dialog, .modal, [data-automation-id="applyModal"], .chatbot_DrawerContentWrapper, .ReactModal__Content'
+        'dialog[open], dialog, [role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, [data-test-modal-id="easy-apply-modal"], .artdeco-modal, .modal-dialog, .modal, [data-automation-id="applyModal"], .chatbot_DrawerContentWrapper, .ReactModal__Content'
       )
     );
   }
@@ -3273,7 +3278,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
   function getActiveFormRoot() {
     const adapter = getActiveAdapter();
 
-    // 1. Adapter-specific & explicit ATS application modals (including inside LinkedIn #interop-outlet.shadowRoot!)
+    // 1. Adapter-specific & explicit ATS application modals (including HTML5 <dialog open> and LinkedIn #interop-outlet.shadowRoot!)
     const modalSelectorList = [
       adapter?.modalSelectors || '',
       '.jobs-easy-apply-modal',
@@ -3281,6 +3286,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       '[data-automation-id="applyModal"]',
       '[class*="apply-modal" i]',
       '[class*="applyModal" i]',
+      'dialog[open][aria-label*="apply" i]',
       '[role="dialog"][aria-label*="apply" i]',
       '[role="dialog"][aria-labelledby*="apply" i]',
       '[role="dialog"][aria-label*="resume" i]',
@@ -3303,20 +3309,27 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       return m;
     }
 
-    // 2. Generic dialog (Light DOM or Shadow DOM) if it looks like an application step, Resume Upload modal, or multi-step wizard dialog
+    // 2. Generic dialog (HTML5 <dialog open>, Light DOM, or Shadow DOM) if it looks like an application step, Resume Upload modal, or multi-step wizard dialog
     const genericDialogs = queryAllDeep(
       document,
-      '[role="dialog"], [aria-modal="true"], .modal-dialog, .modal'
+      'dialog[open], [role="dialog"], [aria-modal="true"], .modal-dialog, .modal'
     );
     for (const d of genericDialogs) {
       if (!isElementVisible(d) || isInsideNonApplicationSection(d)) continue;
       const hasFileUpload = queryAllDeep(d, 'input[type="file"]:not([disabled])').length > 0;
-      const hasStepBtn = Boolean(
-        queryOneDeep(
-          d,
-          '[data-easy-apply-next-button], button[aria-label*="Submit application" i], button[aria-label*="Review your application" i], button[aria-label*="Continue to next step" i]'
-        )
-      );
+      const hasStepBtn =
+        Boolean(
+          queryOneDeep(
+            d,
+            '[data-easy-apply-next-button], button[aria-label*="Submit application" i], button[aria-label*="Review your application" i], button[aria-label*="Continue to next step" i]'
+          )
+        ) ||
+        queryAllDeep(d, 'button').some((b) =>
+          isElementVisible(b) &&
+          /^(next|review|continue|submit\s+application)$/i.test(
+            (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()
+          )
+        );
       if (countVisibleFormInputs(d) >= 2 || hasFileUpload || hasStepBtn) {
         return d;
       }
@@ -3790,7 +3803,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       /\b(continue\s+to\s+(next|review|application)|proceed\s+to\s+(next|review|application)|upload\s+(&|and)\s+continue|parse\s+(&|and)\s+continue|review\s+(your\s+|my\s+)?application|save\s+(&|and)\s+continue|next\s+step)\b/i;
 
     const ignoreRegex =
-      /\b(cancel|back|previous|discard|close|refer|share|save job|saved|job alert|create alert|set alert|notify me|subscribe|newsletter|apply filters|clear|search|cookie|sign in with|continue with google|sign in|log in|apply with linkedin|edit\b)\b/i;
+      /\b(cancel|back|previous|discard|dismiss|close|refer|share|save job|saved|job alert|create alert|set alert|notify me|subscribe|newsletter|apply filters|clear|search|cookie|sign in with|continue with google|sign in|log in|apply with linkedin|edit\b)\b/i;
 
     const allowBareApplyAsSubmit =
       Boolean(hasFormControls) &&
@@ -3901,7 +3914,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
         if (
           footerAncestor &&
           !footerAncestor.closest?.(
-            '[role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
+            'dialog[open], dialog, [role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .artdeco-modal, .modal, .modal-dialog, form'
           )
         ) {
           continue;
@@ -6561,6 +6574,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     const adapter = getActiveAdapter();
     const selectors = [
       adapter?.modalSelectors || '',
+      'dialog[open]',
       '.jobs-easy-apply-modal',
       '[data-test-modal-id="easy-apply-modal"]',
       '.chatbot_DrawerContentWrapper',
@@ -6578,6 +6592,15 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
           // ignore
         }
       }
+      if (m.tagName === 'DIALOG') {
+        const sample = (m.innerText || m.textContent || '').slice(0, 700);
+        return (
+          countVisibleFormInputs(m) >= 1 ||
+          /\b(apply\s+to\s+\S|\d+\s*\/\s*\d+\s*pages?|contact\s+info|resume|review\s+your\s+application|submit\s+application)\b/i.test(
+            sample
+          )
+        );
+      }
       return true;
     });
   }
@@ -6586,8 +6609,10 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     const scope = root && root !== document ? root : document;
     const headingNodes = queryAllDeep(
       scope,
-      'h1, h2, h3, [id*="jobs-apply-header" i], [data-automation-id=" progressBar"], .artdeco-completeness-meter-linear__progress-element, [aria-label*="progress" i], [class*="step-title" i], [class*="stepHeader" i]'
+      'h1, h2, h3, h4, [role="heading"], [id*="jobs-apply-header" i], [data-automation-id="progressBar"], .artdeco-completeness-meter-linear__progress-element, [aria-label*="progress" i], [class*="step-title" i], [class*="stepHeader" i]'
     );
+    const parts = [];
+    const seen = new Set();
     for (const h of headingNodes) {
       if (!isElementVisible(h)) continue;
       const t = (
@@ -6599,9 +6624,22 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       )
         .replace(/\s+/g, ' ')
         .trim();
-      if (t) return t.slice(0, 120);
+      if (t && !seen.has(t.toLowerCase())) {
+        seen.add(t.toLowerCase());
+        parts.push(t.slice(0, 70));
+        if (parts.length >= 3) break;
+      }
     }
-    return '';
+    if (scope !== document) {
+      const topText = (scope.innerText || scope.textContent || '').slice(0, 700);
+      const progressMatch = topText.match(
+        /\b(\d+\s*\/\s*\d+\s*pages?|step\s+\d+\s+of\s+\d+|\d{1,3}%)\b/i
+      );
+      if (progressMatch && !seen.has(progressMatch[1].toLowerCase())) {
+        parts.push(progressMatch[1]);
+      }
+    }
+    return parts.join(' | ').slice(0, 180);
   }
 
   function buildQuickControlSignature(root = document) {
@@ -6655,7 +6693,7 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     if (googleBtn && !hasOpenApplicationModal()) {
       const insideAuthOrPopupContainer = Boolean(
         googleBtn.closest?.(
-          '[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="popup" i], [class*="dialog" i], [class*="drawer" i], [class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="auth" i], [class*="sso" i], [class*="social" i]'
+          'dialog[open], [role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="popup" i], [class*="dialog" i], [class*="drawer" i], [class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="auth" i], [class*="sso" i], [class*="social" i]'
         )
       );
       if (
@@ -6698,11 +6736,13 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
 
     const dialogs = queryAllDeep(
       document,
-      '[role="dialog"], [aria-modal="true"], .modal, [class*="login-modal" i], [class*="auth-modal" i], [class*="signin" i]'
+      'dialog[open], [role="dialog"], [aria-modal="true"], .modal, [class*="login-modal" i], [class*="auth-modal" i], [class*="signin" i]'
     ).filter((d) => isElementVisible(d) && countVisibleFormInputs(d) <= 4);
 
     for (const dlg of dialogs) {
-      if (hasOpenApplicationModal() && dlg.matches?.('.jobs-easy-apply-modal')) continue;
+      if (hasOpenApplicationModal() && dlg.matches?.('.jobs-easy-apply-modal, dialog[open]')) {
+        continue;
+      }
       const dlgHeading = (
         dlg.querySelector('h1, h2, h3, [class*="title" i], [class*="header" i]')?.textContent || ''
       )
@@ -6822,15 +6862,27 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
     }
   }
 
+  function findScrollableModalChildren(root) {
+    if (!root || root === document) return [];
+    return Array.from(root.querySelectorAll('div, section, form'))
+      .filter((el) => {
+        if (!isElementVisible(el) || el.scrollHeight <= el.clientHeight + 40) return false;
+        const oy = window.getComputedStyle(el).overflowY;
+        return oy === 'auto' || oy === 'scroll';
+      })
+      .slice(0, 6);
+  }
+
   async function preScrollFormToMountFields(root = document) {
     try {
-      const containers = queryAllDeep(
+      const explicit = queryAllDeep(
         root !== document ? root : document,
         '.jobs-easy-apply-content, .artdeco-modal__content, [class*="ia-BasePage" i], [class*="modal-body" i]'
       ).filter((c) => isElementVisible(c));
+      const containers = Array.from(new Set([...explicit, ...findScrollableModalChildren(root)]));
 
       for (const c of containers) {
-        if (c.scrollHeight > c.clientHeight + 80 && typeof c.scrollTo === 'function') {
+        if (c.scrollHeight > c.clientHeight + 60 && typeof c.scrollTo === 'function') {
           c.scrollTo({ top: c.scrollHeight, behavior: 'instant' });
           await sleep(140);
           c.scrollTo({ top: 0, behavior: 'instant' });
@@ -6846,9 +6898,12 @@ if (!window.__ROLEPILOT_CONTENT_V234__) {
       if (root && root !== document && typeof root.scrollTo === 'function') {
         root.scrollTo({ top: root.scrollHeight, behavior: 'instant' });
       }
-      const scrollableBodies = queryAllDeep(
+      const explicit = queryAllDeep(
         root !== document ? root : document,
         '.jobs-easy-apply-content, .artdeco-modal__content, [class*="ia-BasePage" i], [class*="modal-body" i]'
+      );
+      const scrollableBodies = Array.from(
+        new Set([...explicit, ...findScrollableModalChildren(root)])
       );
       for (const bodyEl of scrollableBodies) {
         if (bodyEl && typeof bodyEl.scrollTo === 'function') {
