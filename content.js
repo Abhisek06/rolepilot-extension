@@ -1,6 +1,8 @@
-// Companion Content Script v2.3.3
-if (!window.__ROLEPILOT_CONTENT_V233__) {
-  window.__ROLEPILOT_CONTENT_V233__ = true;
+// Companion Content Script v2.3.4
+if (!window.__ROLEPILOT_CONTENT_V234__) {
+  const CONTENT_SCRIPT_VER = '2.3.4';
+  window.__ROLEPILOT_CONTENT_V234__ = true;
+  window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -531,6 +533,8 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     return rect.width > 0 && rect.height > 0;
   }
 
+  let lastLoggedGateSignature = '';
+
   function detectCaptchaOrOtpGate() {
     const captchaSelectors = [
       'iframe[src*="recaptcha"]',
@@ -541,42 +545,99 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
       '#cf-turnstile',
     ];
     for (const sel of captchaSelectors) {
-      const node = document.querySelector(sel);
-      if (node && isElementVisible(node)) {
+      const nodes = document.querySelectorAll(sel);
+      for (const node of nodes) {
+        if (!isElementVisible(node)) continue;
+        const src = (node.getAttribute('src') || '').toLowerCase();
+        if (
+          src.includes('size=invisible') ||
+          node.closest?.('.grecaptcha-badge') ||
+          node.classList?.contains('grecaptcha-badge')
+        ) {
+          continue;
+        }
+        const rect = node.getBoundingClientRect();
+        if (src.includes('recaptcha') && rect.width <= 80 && rect.height <= 70) {
+          continue;
+        }
         return 'CAPTCHA challenge on page — waiting for human verification';
       }
     }
+
+    const rawBodyText = (document.body?.innerText || '').slice(0, 8000);
+    const bodyText = rawBodyText.toLowerCase();
+    const pageHasExplicitOtpPrompt =
+      /\b(enter\s+the\s+\d+[\s-]*(character|digit)\s+(security|verification)\s+code|verification\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+your\s+(email|phone|mobile|inbox)|security\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+your\s+email|enter\s+(the\s+)?(otp|one[\s-]?time\s+(code|password|pin))\s+(sent\s+to|to\s+continue|below)|we('ve|\s+have)\s+sent\s+a\s+(verification|security|one[\s-]?time)\s+code\s+to)\b/i.test(
+        rawBodyText
+      );
 
     const candidateOtpInputs = document.querySelectorAll(
       'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([disabled]):not([readonly])'
     );
     const strictOtpAttrRegex =
-      /(^|[^a-z0-9])(otp|one[_-]?time[_-]?(pin|code|password)|verification[_-]?code|security[_-]?code|auth[_-]?code)([^a-z0-9]|$)/i;
+      /(^|[^a-z0-9])(otp|one[_-]?time[_-]?(pin|code|password)|verification[_-]?code|security[_-]?code)([^a-z0-9]|$)/i;
     const otpLabelHintRegex =
-      /\b(otp|verification\s*code|security\s*code|one[\s-]?time|6[\s-]?digit|8[\s-]?character|enter\s*(the\s*)?code|passcode)\b/i;
+      /\b(otp|verification\s*code|security\s*code|one[\s-]?time\s*(code|password|pin)|authentication\s*code|2fa\s*code|6[\s-]?digit\s*code|8[\s-]?character\s*code|enter\s*(the\s*)?code\s*sent|passcode)\b/i;
+    const nonOtpProfileFieldRegex =
+      /\b(first\s*name|last\s*name|preferred\s*name|legal\s*name|full\s*name|email|e-mail|phone|mobile|telephone|location|city|state|country|zip|postal|pin\s*code|address|linkedin|github|portfolio|website|university|college|school|degree|gpa|company|employer|job\s*title|salary|ctc|compensation|notice|experience|resume|cover\s*letter|military|government|non-compete|subsidiary|sponsorship|authorized)\b/i;
 
     for (const inp of candidateOtpInputs) {
-      if (inp.getAttribute('role') === 'combobox') continue;
-      if (!isElementVisible(inp)) continue;
-      if ((inp.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') {
-        return 'OTP / email verification code required on page';
+      if (
+        inp.getAttribute('role') === 'combobox' ||
+        inp.closest?.(
+          '[role="combobox"], [role="listbox"], .ant-select, .rc-select, .select__control, .select2-container, [class*="select-selector" i], [class*="select-selection" i], [class*="typeahead" i]'
+        )
+      ) {
+        continue;
       }
+      if (!isElementVisible(inp)) continue;
+
+      const hintStr = `${getCleanFieldLabel(inp)} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (nonOtpProfileFieldRegex.test(hintStr) && !otpLabelHintRegex.test(hintStr)) {
+        continue;
+      }
+
+      const hasExplicitOtpLabel = otpLabelHintRegex.test(hintStr);
+      const hasOneTimeAuto = (inp.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code';
       const attrStr = `${inp.name || ''} ${inp.id || ''}`;
-      if (strictOtpAttrRegex.test(attrStr)) {
-        const hintStr = `${getCleanFieldLabel(inp)} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`;
-        const maxLen = Number(inp.getAttribute('maxlength') || 0);
-        if (otpLabelHintRegex.test(hintStr) || (maxLen >= 4 && maxLen <= 10)) {
-          return 'OTP / email verification code required on page';
+      const hasStrictOtpAttr = strictOtpAttrRegex.test(attrStr);
+      const maxLen = Number(inp.getAttribute('maxlength') || 0);
+
+      // Note: React/Octuple/AntD forms routinely set autocomplete="one-time-code" on ordinary inputs to suppress Chrome autofill popups.
+      // Never treat autocomplete="one-time-code" or id substrings as an OTP gate unless corroborated by an explicit OTP label or visible OTP prompt on page!
+      const isGenuineOtpInput =
+        (hasExplicitOtpLabel &&
+          (hasOneTimeAuto || hasStrictOtpAttr || pageHasExplicitOtpPrompt || (maxLen >= 4 && maxLen <= 10))) ||
+        (pageHasExplicitOtpPrompt && (hasOneTimeAuto || hasStrictOtpAttr));
+
+      if (isGenuineOtpInput) {
+        const sig = `inp:${inp.id || ''}:${inp.name || ''}:${hintStr.slice(0, 40)}`;
+        if (lastLoggedGateSignature !== sig && typeof recordFlightEvent === 'function') {
+          lastLoggedGateSignature = sig;
+          recordFlightEvent('gate', 'otp_gate_detected', {
+            id: String(inp.id || '').slice(0, 40),
+            name: String(inp.name || '').slice(0, 40),
+            autocomplete: String(inp.getAttribute('autocomplete') || '').slice(0, 24),
+            hint: hintStr.slice(0, 80),
+            pagePrompt: pageHasExplicitOtpPrompt,
+          });
         }
+        return 'OTP / email verification code required on page';
       }
     }
 
-    const bodyText = (document.body?.innerText || '').slice(0, 6000).toLowerCase();
     if (
+      pageHasExplicitOtpPrompt ||
       bodyText.includes('enter the 8-character security code') ||
       bodyText.includes('verification code sent to your email') ||
       bodyText.includes('enter otp to continue')
     ) {
+      if (lastLoggedGateSignature !== 'body_otp' && typeof recordFlightEvent === 'function') {
+        lastLoggedGateSignature = 'body_otp';
+        recordFlightEvent('gate', 'otp_text_prompt_detected', {});
+      }
       return 'OTP / email security code required to submit';
     }
     if (
@@ -1026,6 +1087,7 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
         `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       createdAtIso: activeFlightRecorder?.createdAtIso || new Date().toISOString(),
       durationMs: activeFlightRecorder ? Date.now() - activeFlightRecorder.startedAtMs : 0,
+      extensionVersion: CONTENT_SCRIPT_VER,
       applicationId: app?.id || '',
       company: app?.company || window.location.hostname,
       roleTitle:
@@ -2398,9 +2460,23 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     return false;
   }
 
+  function resolveComboboxSearchInput(comboEl) {
+    if (!comboEl) return null;
+    if (comboEl.tagName === 'INPUT') return comboEl;
+    const inner = comboEl.querySelector?.(
+      'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([disabled])'
+    );
+    return inner || null;
+  }
+
   async function readComboboxOptionsPreview(comboEl) {
     if (!comboEl) return [];
-    const ctrlId = comboEl.getAttribute('aria-controls') || comboEl.getAttribute('aria-owns');
+    const searchInput = resolveComboboxSearchInput(comboEl);
+    const ctrlId =
+      comboEl.getAttribute('aria-controls') ||
+      comboEl.getAttribute('aria-owns') ||
+      searchInput?.getAttribute?.('aria-controls') ||
+      searchInput?.getAttribute?.('aria-owns');
     if (ctrlId) {
       const localRoot = queryRootForElement(comboEl);
       const listbox =
@@ -2422,8 +2498,8 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
         '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
       ) || comboEl;
     dispatchHumanClick(clickTarget);
-    comboEl.focus?.();
-    comboEl.dispatchEvent(
+    (searchInput || comboEl).focus?.();
+    (searchInput || comboEl).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true })
     );
     await sleep(200);
@@ -2443,29 +2519,30 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
       )
     ).slice(0, 40);
 
-    comboEl.dispatchEvent(
+    (searchInput || comboEl).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
     clickTarget.dispatchEvent?.(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
-    comboEl.blur?.();
+    (searchInput || comboEl).blur?.();
     await sleep(60);
     return texts;
   }
 
   async function typeIntoComboboxInput(comboEl, text) {
-    if (!comboEl) return;
+    const targetInp = resolveComboboxSearchInput(comboEl);
+    if (!targetInp) return;
     if (String(text) === '') {
       const proto = window.HTMLInputElement.prototype;
       const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (nativeSetter) nativeSetter.call(comboEl, '');
-      else comboEl.value = '';
-      comboEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: '' }));
-      comboEl.dispatchEvent(new Event('change', { bubbles: true }));
+      if (nativeSetter) nativeSetter.call(targetInp, '');
+      else targetInp.value = '';
+      targetInp.dispatchEvent(new InputEvent('input', { bubbles: true, data: '' }));
+      targetInp.dispatchEvent(new Event('change', { bubbles: true }));
       return;
     }
-    await setTrustedInputValue(comboEl, String(text), 'Combobox Search', true);
+    await setTrustedInputValue(targetInp, String(text), 'Combobox Search', true);
   }
 
   async function selectCustomComboboxOption(comboEl, targetValue, fieldLabel = '') {
@@ -2475,14 +2552,16 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     } catch {
       // ignore
     }
+    const searchInput = resolveComboboxSearchInput(comboEl);
+    const canTypeSearch = Boolean(searchInput && !searchInput.readOnly);
     const clickTarget =
       comboEl.closest?.(
         '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
       ) || comboEl;
 
     await dispatchTrustedOrHumanClick(clickTarget, `combobox_open:${fieldLabel.slice(0, 30)}`);
-    comboEl.focus?.();
-    comboEl.dispatchEvent(
+    (searchInput || comboEl).focus?.();
+    (searchInput || comboEl).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', bubbles: true })
     );
     await sleep(220);
@@ -2519,9 +2598,9 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
       for (const tok of searchTokens) {
         pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
         if (pickNode) break;
-        if (comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
-          await typeIntoComboboxInput(comboEl, '');
-          await typeIntoComboboxInput(comboEl, tok);
+        if (canTypeSearch) {
+          await typeIntoComboboxInput(searchInput, '');
+          await typeIntoComboboxInput(searchInput, tok);
           await sleep(340);
           optNodes = getVisiblePopupOptions();
           pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
@@ -2533,10 +2612,10 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     // 2. University / College "Other" fallback
     if (!pickNode && isUniversityOrCollegeField(combinedDesc)) {
       pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
-      if (!pickNode && comboEl.tagName === 'INPUT' && !comboEl.readOnly) {
+      if (!pickNode && canTypeSearch) {
         for (const fallbackTerm of ['Other', 'Not Listed', 'Others']) {
-          await typeIntoComboboxInput(comboEl, '');
-          await typeIntoComboboxInput(comboEl, fallbackTerm);
+          await typeIntoComboboxInput(searchInput, '');
+          await typeIntoComboboxInput(searchInput, fallbackTerm);
           await sleep(340);
           optNodes = getVisiblePopupOptions();
           pickNode = findBestPopupOptionMatch(optNodes, fallbackTerm, combinedDesc);
@@ -2552,8 +2631,8 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
         combinedDesc
       )
     ) {
-      if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
-        await typeIntoComboboxInput(comboEl, '');
+      if (canTypeSearch && searchInput.value) {
+        await typeIntoComboboxInput(searchInput, '');
         await sleep(220);
       }
       optNodes = getVisiblePopupOptions();
@@ -2577,8 +2656,8 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
       !pickNode &&
       /\b(upload\s+your\s+resume|select\s+(a\s+)?resume|choose\s+(a\s+)?resume)\b/i.test(combinedDesc)
     ) {
-      if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
-        await typeIntoComboboxInput(comboEl, '');
+      if (canTypeSearch && searchInput.value) {
+        await typeIntoComboboxInput(searchInput, '');
         await sleep(200);
       }
       optNodes = getVisiblePopupOptions();
@@ -2592,23 +2671,25 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
       await dispatchTrustedOrHumanClick(pickNode, `combobox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
       // Close multi-select / Eightfold Octuple dropdown popup cleanly so it doesn't stay open over fields below
-      comboEl.dispatchEvent(
+      (searchInput || comboEl).dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
       );
       clickTarget.dispatchEvent?.(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
       );
+      (searchInput || comboEl).blur?.();
       comboEl.blur?.();
       await sleep(60);
       return true;
     }
 
-    if (comboEl.tagName === 'INPUT' && !comboEl.readOnly && comboEl.value) {
-      await typeIntoComboboxInput(comboEl, '');
+    if (canTypeSearch && searchInput.value) {
+      await typeIntoComboboxInput(searchInput, '');
     }
-    comboEl.dispatchEvent(
+    (searchInput || comboEl).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
+    (searchInput || comboEl).blur?.();
     comboEl.blur?.();
     return false;
   }
@@ -4226,7 +4307,7 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     // ------------------------------------------------------------------------
     const comboboxEls = queryAllDeep(
       root,
-      'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"])'
+      'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"]), .ant-select input:not([type="hidden"]):not([disabled]), .rc-select input:not([type="hidden"]):not([disabled]), input[class*="selection-search-input" i]:not([disabled])'
     ).filter(
       (el) =>
         !isNonApplicationChromeControl(el) &&
@@ -4237,9 +4318,19 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
     );
 
     for (const combo of comboboxEls) {
+      if (handledElements.has(combo)) continue;
       handledElements.add(combo);
       for (const innerInput of queryAllDeep(combo, 'input')) {
         handledElements.add(innerInput);
+      }
+      const comboWrapper = combo.closest?.(
+        '[role="combobox"], .ant-select, .rc-select, .select__control, [class*="select-selector" i]'
+      );
+      if (comboWrapper) {
+        handledElements.add(comboWrapper);
+        for (const sibInput of queryAllDeep(comboWrapper, 'input')) {
+          handledElements.add(sibInput);
+        }
       }
 
       const existingComboVal = readComboboxCurrentDisplayValue(combo);
@@ -8865,8 +8956,11 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (window.__ROLEPILOT_ACTIVE_CONTENT_VER__ !== CONTENT_SCRIPT_VER) {
+      return false;
+    }
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.3.3' });
+      sendResponse({ ready: true, version: CONTENT_SCRIPT_VER });
       return false;
     }
 
@@ -8910,6 +9004,7 @@ if (!window.__ROLEPILOT_CONTENT_V233__) {
           reportId: `diag_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           createdAtIso: new Date().toISOString(),
           durationMs: activeFlightRecorder ? Date.now() - activeFlightRecorder.startedAtMs : 0,
+          extensionVersion: CONTENT_SCRIPT_VER,
           applicationId: app?.id || '',
           company: app?.company || document.title?.slice(0, 80) || window.location.hostname,
           roleTitle:
