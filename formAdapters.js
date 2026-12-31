@@ -312,6 +312,38 @@
         'a[href*="/accounts/google/login"], a[href*="/auth/google"], button[data-test*="google" i], [class*="google-login" i], [id*="google-signin" i]',
     },
     {
+      id: 'eightfold_ai',
+      label: 'Eightfold AI Career Portal (Microsoft / Enterprise)',
+      match: (host, path, doc) =>
+        host.includes('eightfold.ai') ||
+        host.includes('careers.microsoft.com') ||
+        (path.includes('/careers/') &&
+          Boolean(
+            doc?.querySelector?.(
+              '[data-test-id*="position-apply-button" i], a[href*="/careers/apply?pid="], [class*="ef-"], script[src*="eightfold"]'
+            )
+          )),
+      isModalScoped: false,
+      minInputsForForm: 2,
+      requiresTypeaheadClick: true,
+      supportsSelect2: true,
+      supportsListboxButtons: true,
+      modalSelectors:
+        '[role="dialog"], [aria-modal="true"], [class*="ef-modal" i], [class*="apply-modal" i]',
+      formRootSelectors:
+        '[data-test-id*="apply-form" i], form[action*="apply" i], form, main',
+      applyButtonSelectors:
+        '[data-test-id*="position-apply-button" i], a[href*="/careers/apply?pid="], button[data-test-id*="apply" i]',
+      nextButtonSelectors:
+        'button[data-test-id*="next" i], button[data-test-id*="continue" i]',
+      submitButtonSelectors:
+        'button[data-test-id*="submit" i], button[type="submit"]',
+      errorSelectors:
+        '[role="alert"], .error, .error-message, .field-error, [class*="error-text" i]',
+      googleSsoSelectors:
+        'a[href*="google_auth" i], a[href*="provider=google" i], button[data-test-id*="google" i], a[data-test-id*="google" i], [data-testid*="google" i], button[aria-label*="Google" i], a[aria-label*="Google" i], [class*="google-login" i], [class*="google-btn" i], [class*="sso-google" i]',
+    },
+    {
       id: 'enterprise_and_generic',
       label: 'Enterprise & Custom Career Form',
       match: () => true,
@@ -346,23 +378,105 @@
     return FORM_ADAPTERS[FORM_ADAPTERS.length - 1];
   }
 
+  function isCompetingNonGoogleSsoButton(el, extractTextsFn) {
+    if (!el) return false;
+    const href = String(
+      el.getAttribute?.('href') || el.getAttribute?.('data-href') || ''
+    ).toLowerCase();
+    const attrs = [
+      el.id || '',
+      el.getAttribute?.('data-provider') || '',
+      el.getAttribute?.('data-idp') || '',
+      el.getAttribute?.('data-source') || '',
+      el.getAttribute?.('data-test-id') || '',
+      el.getAttribute?.('data-testid') || '',
+      el.getAttribute?.('data-automation-id') || '',
+      el.getAttribute?.('aria-label') || '',
+      el.getAttribute?.('title') || '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    const texts = typeof extractTextsFn === 'function' ? extractTextsFn(el) : [];
+    const joined = `${texts.join(' ')} ${attrs}`.replace(/\s+/g, ' ').trim();
+
+    // Never flag a genuine Google login button as competing
+    if (/\bgoogle\b/i.test(joined) && !/\b(microsoft|apple|facebook|linkedin|github)\b/i.test(joined)) {
+      return false;
+    }
+
+    if (
+      href.includes('microsoft_auth') ||
+      href.includes('login.microsoftonline.com') ||
+      href.includes('login.live.com') ||
+      href.includes('appleid.apple.com') ||
+      href.includes('facebook_auth') ||
+      href.includes('linkedin_auth') ||
+      href.includes('github_auth') ||
+      /\bprovider=(microsoft|azure|live|apple|facebook|linkedin|github)\b/i.test(href)
+    ) {
+      return true;
+    }
+
+    if (
+      /\b(data-provider|provider|sso|login|signin|sign-in|auth)[-_:\s]*(microsoft|azuread|live|apple|facebook|linkedin|github)\b/i.test(
+        attrs
+      ) ||
+      /\b(microsoft|apple|facebook|linkedin|github)[-_](sso|login|signin|sign-in|auth|oauth)\b/i.test(
+        attrs
+      )
+    ) {
+      return true;
+    }
+
+    if (
+      /\b(continue|sign\s*in|log\s*in|sign\s*up|register|connect|authenticate|proceed|use|apply)\s+(with|using|via|through)\s+(microsoft|microsoft\s+account|work\s+or\s+school|apple|apple\s+id|facebook|linkedin|github|twitter|x|yahoo|corporate\s+sso)\b/i.test(
+        joined
+      )
+    ) {
+      return true;
+    }
+
+    // Bare provider button ("Microsoft", "Apple", "Facebook", "LinkedIn") inside a login/SSO popup or auth container
+    if (
+      texts.some((t) =>
+        /^(microsoft|microsoft\s+account|apple|apple\s+id|facebook|linkedin|github)$/i.test(t.trim())
+      ) &&
+      Boolean(
+        el.closest?.(
+          '[class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="signup" i], [class*="auth" i], [class*="sso" i], [class*="social" i], [role="dialog"], [aria-modal="true"], .modal'
+        )
+      )
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
   function findGoogleSsoButton(root, isElementVisible, isButtonDisabled, extractTextsFn) {
     const adapter = resolveActiveAdapter();
     const selectors = [
       adapter?.googleSsoSelectors || '',
       'a[href*="accounts.google.com/o/oauth2"]',
       'a[href*="/auth/google"]',
+      'a[href*="google_auth" i]',
+      'a[href*="google_login" i]',
+      'a[href*="provider=google" i]',
+      'a[href*="idp=google" i]',
       'a[href*="/oauth2/authorization/google"]',
       'a[href*="/accounts/google/login"]',
-      'button[data-provider="google"]',
-      '[data-testid*="google-login" i]',
-      '[data-testid*="google-signin" i]',
+      'a[href*="/sso/google"]',
+      'button[data-provider*="google" i]',
+      '[data-idp*="google" i]',
+      '[data-test-id*="google" i]',
+      '[data-testid*="google" i]',
+      '[data-automation-id*="google" i]',
       '#login-google-button',
       '.gsi-material-button',
-      'button[aria-label*="Continue with Google" i]',
-      'button[aria-label*="Sign in with Google" i]',
-      'a[aria-label*="Continue with Google" i]',
-      'a[aria-label*="Sign in with Google" i]',
+      'button[aria-label*="Google" i]',
+      'a[aria-label*="Google" i]',
+      '[role="button"][aria-label*="Google" i]',
       'button',
       'a[href]',
       '[role="button"]',
@@ -371,41 +485,94 @@
       .join(', ');
 
     const nodes = querySelectorAllDeep(root || document, selectors);
-    const explicitGooglePhrase =
-      /^(continue\s+with\s+google|sign\s*in\s+with\s+google|log\s*in\s+with\s+google|sign\s*up\s+with\s+google|login\s+via\s+google|sign\s*in\s+using\s+google|google\s+sign\s*in)$/i;
+    const googleLoginPhrase =
+      /\b(continue|sign\s*in|log\s*in|sign\s*up|register|connect|authenticate|proceed|use|apply)\s+(with|using|via|through)\s+google(\s+account)?\b/i;
+    const googleExactShort =
+      /^(google|google\s+account|google\s+sign[\s-]?in|google\s+log[\s-]?in|google\s+sso)$/i;
 
     for (const el of nodes) {
       if (!isElementVisible(el) || isButtonDisabled(el)) continue;
       if (el.closest?.('footer, [role="contentinfo"]')) continue;
+      if (isCompetingNonGoogleSsoButton(el, extractTextsFn)) continue;
 
-      const href = String(el.getAttribute?.('href') || '').toLowerCase();
+      const href = String(
+        el.getAttribute?.('href') || el.getAttribute?.('data-href') || ''
+      ).toLowerCase();
+      const onclick = String(el.getAttribute?.('onclick') || '').toLowerCase();
+      const attrs = [
+        el.id || '',
+        typeof el.className === 'string' ? el.className : '',
+        el.getAttribute?.('data-provider') || '',
+        el.getAttribute?.('data-idp') || '',
+        el.getAttribute?.('data-source') || '',
+        el.getAttribute?.('data-test-id') || '',
+        el.getAttribute?.('data-testid') || '',
+        el.getAttribute?.('data-automation-id') || '',
+        el.getAttribute?.('aria-label') || '',
+        el.getAttribute?.('title') || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+
       const texts = extractTextsFn(el);
-      const joined = texts.join(' ').trim();
-      if (/share|play\s+store|google\s+play|google\s+maps|translate|calendar/i.test(`${joined} ${href}`)) {
+      const joined = `${texts.join(' ')} ${attrs}`.trim();
+
+      if (
+        /share|play\s+store|google\s+play|google\s+maps|translate|calendar|google\s+cloud|google\s+scholar|google\s+drive|google\s+docs|recaptcha|privacy\s+policy|terms\s+of\s+service/i.test(
+          `${joined} ${href}`
+        )
+      ) {
         continue;
       }
 
       if (
         href.includes('accounts.google.com/o/oauth2') ||
         href.includes('/auth/google') ||
+        href.includes('google_auth') ||
+        href.includes('google_login') ||
+        href.includes('google-oauth') ||
         href.includes('/oauth2/authorization/google') ||
-        href.includes('/accounts/google/login')
+        href.includes('/accounts/google/login') ||
+        href.includes('/sso/google') ||
+        /[?&](provider|idp|connection)=google\b/.test(href) ||
+        onclick.includes('google_auth') ||
+        onclick.includes("'google'") ||
+        onclick.includes('"google"')
       ) {
         return el;
       }
 
-      if (texts.some((t) => explicitGooglePhrase.test(t.trim()))) {
+      if (
+        texts.some((t) => googleLoginPhrase.test(t.trim())) ||
+        googleLoginPhrase.test(el.getAttribute?.('aria-label') || '') ||
+        googleLoginPhrase.test(el.getAttribute?.('title') || '')
+      ) {
         return el;
       }
 
-      // Social login row where button simply says "Google" next to a Google icon inside a login container
+      // Explicit Google SSO provider attribute on button/link
       if (
-        texts.some((t) => /^google$/i.test(t.trim())) &&
-        Boolean(
-          el.closest?.(
-            '[class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="auth" i], [class*="sso" i], [class*="social" i], [role="dialog"], form'
-          )
-        )
+        /\b(google[-_]?(sso|login|signin|sign-in|signup|auth|oauth|btn|button)|(sso|login|signin|sign-in|auth)[-_]?google)\b/i.test(
+          attrs
+        ) ||
+        /^(google)$/i.test(el.getAttribute?.('data-provider') || '') ||
+        /^(google)$/i.test(el.getAttribute?.('data-idp') || '')
+      ) {
+        return el;
+      }
+
+      // Social login row where button simply says "Google" (or has a Google logo image + "Google")
+      const hasGoogleIcon = Boolean(
+        el.querySelector?.('img[alt*="google" i], img[src*="google" i], svg[aria-label*="google" i], [class*="google" i]')
+      );
+      if (
+        texts.some((t) => googleExactShort.test(t.trim())) &&
+        (hasGoogleIcon ||
+          Boolean(
+            el.closest?.(
+              '[class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="signup" i], [class*="auth" i], [class*="sso" i], [class*="social" i], [class*="ef-" i], [role="dialog"], [aria-modal="true"], .modal, form'
+            )
+          ))
       ) {
         return el;
       }
@@ -429,5 +596,6 @@
     querySelectorDeep,
     resolveActiveAdapter,
     findGoogleSsoButton,
+    isCompetingNonGoogleSsoButton,
   };
 })();

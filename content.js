@@ -1,6 +1,6 @@
-// Companion Content Script v2.2.0
-if (!window.__ROLEPILOT_CONTENT_V220__) {
-  window.__ROLEPILOT_CONTENT_V220__ = true;
+// Companion Content Script v2.3.0
+if (!window.__ROLEPILOT_CONTENT_V230__) {
+  window.__ROLEPILOT_CONTENT_V230__ = true;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
   let activeApplyRunInProgress = false;
@@ -41,6 +41,15 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
       );
     }
     return null;
+  }
+
+  function isCompetingSsoBtn(el) {
+    if (window.__RP_FORM_ADAPTERS__?.isCompetingNonGoogleSsoButton) {
+      return Boolean(
+        window.__RP_FORM_ADAPTERS__.isCompetingNonGoogleSsoButton(el, extractCleanButtonTexts)
+      );
+    }
+    return false;
   }
 
   function sleep(ms) {
@@ -719,12 +728,24 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     } catch {
       safeDetail = {};
     }
-    activeFlightRecorder.timeline.push({
+    const entry = {
       tMs: Date.now() - activeFlightRecorder.startedAtMs,
       phase: String(phase || '').slice(0, 40),
       event: String(event || '').slice(0, 60),
       detail: safeDetail,
-    });
+    };
+    activeFlightRecorder.timeline.push(entry);
+    try {
+      void chrome.runtime
+        .sendMessage({
+          type: 'CONTENT_RECORD_FLIGHT_EVENT',
+          applicationId: activeFlightRecorder.application?.id || '',
+          entry,
+        })
+        .catch(() => {});
+    } catch {
+      // ignore if extension context reloaded
+    }
   }
 
   function describeNodeSkeleton(el) {
@@ -1486,6 +1507,8 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     const seenEls = new Set();
     const rawInteractive = [];
 
+    const googleSsoEl = findGoogleSsoButtonOnPage(root) || findGoogleSsoButtonOnPage(document);
+
     for (const scope of searchScope) {
       const nodes = queryAllDeep(
         scope,
@@ -1512,6 +1535,9 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) {
           continue;
         }
+        if (isCompetingSsoBtn(el)) {
+          continue;
+        }
         rawInteractive.push(el);
       }
     }
@@ -1520,9 +1546,9 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     const h1Rect = mainH1?.getBoundingClientRect?.() || null;
     const h1DocTop = h1Rect ? h1Rect.top + window.scrollY : 200;
 
-    // Prioritize high-signal Submit / Apply / Continue / Next / Review buttons ahead of "Edit" or generic links!
+    // Prioritize high-signal Submit / Apply / Continue / Next / Review / Google SSO buttons ahead of "Edit" or generic links!
     const ctaPriorityRegex =
-      /\b(submit|apply|continue|next|review|send|finish|complete|confirm|proceed|interested|start|begin)\b/i;
+      /\b(submit|apply|continue|next|review|send|finish|complete|confirm|proceed|interested|start|begin|google)\b/i;
     const scoredInteractive = rawInteractive
       .map((el, idx) => {
         const text = (
@@ -1539,6 +1565,7 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         const docTopPx = Math.round(rect.top + window.scrollY);
         const nearMainHeading = mainH1 ? Math.abs(docTopPx - h1DocTop) <= 850 : docTopPx <= 950;
         let priority = 0;
+        if (googleSsoEl && (el === googleSsoEl || el.contains?.(googleSsoEl))) priority += 180;
         if (ctaPriorityRegex.test(text)) priority += 100;
         if (nearMainHeading) priority += 45;
         if (el.tagName === 'BUTTON' || el.tagName === 'INPUT') priority += 30;
@@ -3234,6 +3261,9 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     const seen = new Set();
 
     for (const { node, isPopup } of scopes) {
+      // Never treat a login / Google SSO popup as an "Apply Manually" apply-method popup!
+      if (isPopup && findGoogleSsoButtonOnPage(node)) continue;
+
       const els = queryAllDeep(
         node,
         '[data-automation-id="autofillWithResume"], [data-automation-id="applyManually"], #applyOption-top-manual, #applyOption-bottom-manual, a[href*="/talentcommunity/apply/"], button, a[href], a[role="button"], [role="button"], [role="menuitem"], input[type="button"], label[for], label'
@@ -3253,6 +3283,7 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         if (!isElementVisible(el) || isButtonDisabled(el)) continue;
         if (el.closest?.('nav, [role="navigation"]')) continue;
         if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) continue;
+        if (isCompetingSsoBtn(el)) continue;
 
         const autoId = [
           el.getAttribute('data-automation-id') || '',
@@ -3354,6 +3385,7 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
       if (!isElementVisible(el) || isButtonDisabled(el)) continue;
       if (el.closest?.('nav, footer, [role="navigation"], [role="contentinfo"]')) continue;
       if (isInsideNonApplicationSection(el) || isInsideSecondaryJobListOrCard(el)) continue;
+      if (isCompetingSsoBtn(el)) continue;
       if (el.tagName === 'BUTTON' && el.type === 'submit' && genuineFormAlreadyOpen) {
         continue;
       }
@@ -3511,7 +3543,8 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         (b) =>
           isElementVisible(b) &&
           !isInsideNonApplicationSection(b) &&
-          !isInsideSecondaryJobListOrCard(b)
+          !isInsideSecondaryJobListOrCard(b) &&
+          !isCompetingSsoBtn(b)
       );
 
       for (const btn of explicitButtons) {
@@ -3560,7 +3593,8 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         (b) =>
           isElementVisible(b) &&
           !isInsideNonApplicationSection(b) &&
-          !isInsideSecondaryJobListOrCard(b)
+          !isInsideSecondaryJobListOrCard(b) &&
+          !isCompetingSsoBtn(b)
       );
 
       for (const btn of buttons) {
@@ -3605,7 +3639,9 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         const fallbackSubmits = queryAllDeep(
           scope,
           'button[type="submit"], input[type="submit"]'
-        ).filter((b) => isElementVisible(b) && !isNonApplicationChromeControl(b));
+        ).filter(
+          (b) => isElementVisible(b) && !isNonApplicationChromeControl(b) && !isCompetingSsoBtn(b)
+        );
 
         for (const fb of fallbackSubmits) {
           const texts = extractCleanButtonTexts(fb);
@@ -6268,14 +6304,54 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
       return { isLoginGate: true, reason: 'Portal sign-in / password gate' };
     }
 
-    if (
-      !hasGenuineApplicationFormOnScreen() &&
-      !findInitialApplyTrigger() &&
-      /\b(\/login|\/signin|\/sign-in|\/authwall|\/uas\/login|\/account\/login|\/users\/sign_in|\/candidate\/login)\b/i.test(
-        pathAndQuery
-      )
-    ) {
-      return { isLoginGate: true, reason: 'Portal sign-in URL gate' };
+    // Universal Google-first & Social SSO gate detection (catches Eightfold AI / Microsoft Careers / modern password-less social SSO popups & pages!)
+    const googleBtn = findGoogleSsoButtonOnPage(scope);
+    const hasCompetingSso = queryAllDeep(scope, 'button, a[href], [role="button"]').some(
+      (b) => isElementVisible(b) && isCompetingSsoBtn(b)
+    );
+
+    if (googleBtn && !hasOpenApplicationModal()) {
+      const insideAuthOrPopupContainer = Boolean(
+        googleBtn.closest?.(
+          '[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i], [class*="popup" i], [class*="dialog" i], [class*="drawer" i], [class*="login" i], [class*="signin" i], [class*="sign-in" i], [class*="auth" i], [class*="sso" i], [class*="social" i]'
+        )
+      );
+      if (
+        insideAuthOrPopupContainer ||
+        (!hasGenuineApplicationFormOnScreen() &&
+          (hasCompetingSso || !findInitialApplyTrigger() || visiblePasswords.length > 0))
+      ) {
+        return { isLoginGate: true, reason: 'Google SSO sign-in prompt' };
+      }
+    }
+
+    if (!hasGenuineApplicationFormOnScreen() && !findInitialApplyTrigger()) {
+      if (hasCompetingSso) {
+        return { isLoginGate: true, reason: 'Portal social SSO sign-in gate' };
+      }
+      if (
+        /\b(\/login|\/signin|\/sign-in|\/authwall|\/uas\/login|\/account\/login|\/users\/sign_in|\/candidate\/login)\b/i.test(
+          pathAndQuery
+        )
+      ) {
+        return { isLoginGate: true, reason: 'Portal sign-in URL gate' };
+      }
+      if (inputCount <= 3) {
+        const pageHeadings = queryAllDeep(
+          scope,
+          'h1, h2, h3, [class*="title" i], [class*="heading" i]'
+        ).filter((h) => isElementVisible(h));
+        for (const h of pageHeadings) {
+          const hTxt = (h.textContent || '').replace(/\s+/g, ' ').trim();
+          if (
+            /^(sign\s*in|log\s*in|sign\s*in\s+to\s+(continue|apply|your\s+account)|choose\s+how\s+to\s+sign\s+in|log\s*in\s+to\s+apply|continue\s+to\s+apply|sign\s*up\s+to\s+apply|create\s+an?\s+account\s+to\s+apply)$/i.test(
+              hTxt
+            )
+          ) {
+            return { isLoginGate: true, reason: `Portal login screen (${hTxt.slice(0, 40)})` };
+          }
+        }
+      }
     }
 
     const dialogs = queryAllDeep(
@@ -6291,7 +6367,7 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         .replace(/\s+/g, ' ')
         .trim();
       if (
-        /\b(sign\s*in|log\s*in|login|welcome\s+back|continue\s+to\s+apply|sign\s*up\s+to\s+apply|create\s+an?\s+account\s+to\s+apply)\b/i.test(
+        /\b(sign\s*in|log\s*in|login|welcome\s+back|continue\s+to\s+apply|sign\s*up\s+to\s+apply|create\s+an?\s+account\s+to\s+apply|choose\s+how\s+to\s+sign\s+in)\b/i.test(
           dlgHeading
         )
       ) {
@@ -6303,10 +6379,10 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
   }
 
   async function attemptAutomaticGoogleSsoLogin(application) {
-    const hostKey = `rp_google_sso_ts::${window.location.hostname.toLowerCase()}`;
+    const hostKey = `rp_google_sso_ts::${application?.id || 'manual'}::${window.location.hostname.toLowerCase()}`;
     try {
       const prevTs = Number(sessionStorage.getItem(hostKey) || '0');
-      if (prevTs && Date.now() - prevTs < 150000) {
+      if (prevTs && Date.now() - prevTs < 25000) {
         return { attempted: false };
       }
     } catch {
@@ -6331,6 +6407,17 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
       // ignore
     }
 
+    // Do not count the Google SSO login step against the 3-attempt document cap if SSO uses a popup window!
+    try {
+      const attemptKey = `${application?.id || 'manual'}::${window.location.href.split('#')[0]}`;
+      if (window.__ROLEPILOT_DOC_ATTEMPTS_MAP__?.[attemptKey] > 0) {
+        window.__ROLEPILOT_DOC_ATTEMPTS_MAP__[attemptKey] -= 1;
+      }
+    } catch {
+      // ignore
+    }
+
+    await notifyBackgroundExpectingNavigation(application);
     try {
       await chrome.runtime.sendMessage({
         type: 'CONTENT_STARTING_GOOGLE_SSO',
@@ -6343,7 +6430,11 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     const btnLabel = (extractCleanButtonTexts(ssoBtn)[0] || 'Continue with Google').slice(0, 44);
     showBanner(`Login required — automatically clicking "${btnLabel}"...`, 'green');
     await humanPause(650, 1250);
-    dispatchHumanClick(ssoBtn);
+    recordFlightEvent('auth', 'clicking_google_sso', {
+      label: btnLabel,
+      host: window.location.hostname.toLowerCase(),
+    });
+    await dispatchTrustedOrHumanClick(ssoBtn, `google_sso:${btnLabel}`);
     await sleep(2800);
 
     return { attempted: true, status: 'awaiting_google_sso' };
@@ -6501,6 +6592,24 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         };
       }
       return { status: 'awaiting_google_sso' };
+    }
+
+    // If an external portal redirected directly to Microsoft account login (with zero Google Sign-In option), pause cleanly on attempt 1 instead of retrying 3 times
+    if (
+      window.location.hostname.includes('login.microsoftonline.com') ||
+      window.location.hostname.includes('login.live.com')
+    ) {
+      recordFlightEvent('auth', 'microsoft_login_wall_detected', {
+        host: window.location.hostname.toLowerCase(),
+      });
+      const msNote =
+        'Portal redirected directly to Microsoft account sign-in (no Google login option on this screen) — tab kept open.';
+      showBanner(msNote, 'amber');
+      return {
+        status: 'needs_human_click',
+        notes: msNote,
+        closeTab: false,
+      };
     }
 
     // Wait for SPA job details / Apply button / SmartApply step to finish hydrating in background tabs
@@ -6833,6 +6942,13 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         findInitialApplyTrigger(application);
 
       if (!trigger) {
+        // Before asking AI, double-check if a Google SSO login prompt is visible on this page!
+        if (findGoogleSsoButtonOnPage(document) && !hasGenuineApplicationFormOnScreen()) {
+          const ssoBeforeAi = await attemptAutomaticGoogleSsoLogin(application);
+          if (ssoBeforeAi.attempted) {
+            return { status: ssoBeforeAi.status };
+          }
+        }
         recordFlightEvent('phase_a', 'no_deterministic_apply_trigger_asking_ai');
         const aiFind = await askAiForActionOrVerification('find_action', application, document);
         if (aiFind?.analysis?.state === 'recruiter_email_popup' && aiFind.analysis.recruiterEmail) {
@@ -6848,14 +6964,21 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
           aiFind.buttonMap.has(aiFind.analysis.targetButtonId)
         ) {
           const pickedEl = aiFind.buttonMap.get(aiFind.analysis.targetButtonId);
-          const pickedText = extractCleanButtonTexts(pickedEl).join(' ');
-          trigger = {
-            el: pickedEl,
-            kind: APPLY_WITH_RESUME_ACTION_REGEX.test(pickedText)
-              ? 'apply_with_resume'
-              : 'ai_detected_apply',
-            label: (pickedText || 'Apply').slice(0, 48),
-          };
+          if (pickedEl && isCompetingSsoBtn(pickedEl)) {
+            const ssoOverride = await attemptAutomaticGoogleSsoLogin(application);
+            if (ssoOverride.attempted) {
+              return { status: ssoOverride.status };
+            }
+          } else if (pickedEl) {
+            const pickedText = extractCleanButtonTexts(pickedEl).join(' ');
+            trigger = {
+              el: pickedEl,
+              kind: APPLY_WITH_RESUME_ACTION_REGEX.test(pickedText)
+                ? 'apply_with_resume'
+                : 'ai_detected_apply',
+              label: (pickedText || 'Apply').slice(0, 48),
+            };
+          }
         }
       }
 
@@ -6902,6 +7025,11 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
               break;
             }
 
+            // Check for login / Google SSO gate BEFORE popup apply-method choice so login modals never click generic "Continue" instead of "Sign in with Google"!
+            if (detectPortalLoginGate(document).isLoginGate) {
+              break;
+            }
+
             const popupChoice = findApplyMethodChoiceAction(clickedChoiceEls, true);
             if (popupChoice?.el) {
               if (
@@ -6909,6 +7037,9 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
                 Date.now() - waitStart < 950
               ) {
                 await sleep(400);
+                if (detectPortalLoginGate(document).isLoginGate) {
+                  break;
+                }
                 const recheckChoice =
                   findApplyMethodChoiceAction(clickedChoiceEls, true) || popupChoice;
                 clickedChoiceEls.add(recheckChoice.el);
@@ -7269,6 +7400,12 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
       }
 
       if (!submitBtn && !nextBtn) {
+        if (detectPortalLoginGate(document).isLoginGate) {
+          const ssoMidStep = await attemptAutomaticGoogleSsoLogin(application);
+          if (ssoMidStep.attempted) {
+            return { status: ssoMidStep.status };
+          }
+        }
         const aiBtn = await askAiForActionOrVerification('find_action', application, root);
         if (aiBtn?.analysis?.state === 'recruiter_email_popup' && aiBtn.analysis.recruiterEmail) {
           return convertJobToEmailOutreach(
@@ -7300,14 +7437,16 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
           aiBtn.buttonMap.has(aiBtn.analysis.targetButtonId)
         ) {
           const picked = aiBtn.buttonMap.get(aiBtn.analysis.targetButtonId);
-          const pickedText = extractCleanButtonTexts(picked).join(' ').toLowerCase();
-          if (
-            aiBtn.analysis.buttonIntent === 'submit' ||
-            /\b(submit|send application|finish|complete application)\b/.test(pickedText)
-          ) {
-            submitBtn = picked;
-          } else {
-            nextBtn = picked;
+          if (picked && !isCompetingSsoBtn(picked)) {
+            const pickedText = extractCleanButtonTexts(picked).join(' ').toLowerCase();
+            if (
+              aiBtn.analysis.buttonIntent === 'submit' ||
+              /\b(submit|send application|finish|complete application)\b/.test(pickedText)
+            ) {
+              submitBtn = picked;
+            } else {
+              nextBtn = picked;
+            }
           }
         }
       }
@@ -7672,7 +7811,14 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     if (host.includes('ashbyhq.com')) return 'Ashby';
     if (host.includes('myworkdayjobs.com')) return 'Workday Career Portal';
     if (host.includes('smartrecruiters.com')) return 'SmartRecruiters';
-    const cleanHost = host.replace(/^(www|careers|jobs)\./, '').split('.')[0] || 'Company';
+    const cleanHost =
+      host
+        .replace(
+          /^(?:(?:www|apply|careers|career|jobs|search|join|work|talent|recruiting|hire|hiring|boards|job-boards|global)\.)+/i,
+          ''
+        )
+        .replace(/\.eightfold\.ai$/i, '')
+        .split('.')[0] || 'Company';
     return `Target Career (${cleanHost.charAt(0).toUpperCase() + cleanHost.slice(1)})`;
   }
 
@@ -8274,7 +8420,20 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     if (!window.location.hostname.includes('accounts.google.com')) {
       return { ok: false, reason: 'not_google_accounts' };
     }
-    await sleep(900);
+
+    // Poll up to 2.2s for Google Account Chooser tiles or OAuth Continue button to hydrate
+    let accountTiles = [];
+    const pollStart = Date.now();
+    while (Date.now() - pollStart < 2200) {
+      await sleep(450);
+      accountTiles = Array.from(
+        document.querySelectorAll('[data-identifier], [data-email]')
+      ).filter((el) => isElementVisible(el));
+      const hasApprove = Boolean(
+        document.querySelector('#submit_approve_access') || accountTiles.length > 0
+      );
+      if (hasApprove) break;
+    }
 
     // Never interfere if Google asks for a password, 2FA/Passkey, or CAPTCHA
     const hasPasswordInput = Array.from(
@@ -8286,9 +8445,6 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
     }
 
     const cleanTarget = String(preferredEmail || '').trim().toLowerCase();
-    const accountTiles = Array.from(
-      document.querySelectorAll('[data-identifier], [data-email]')
-    ).filter((el) => isElementVisible(el));
 
     if (accountTiles.length > 0) {
       let chosen = null;
@@ -8310,16 +8466,27 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         });
       }
       if (chosen) {
-        dispatchHumanClick(chosen);
-        await sleep(1600);
+        const clickRow =
+          chosen.closest('div[role="link"], div[role="button"], li, [data-authuser]') || chosen;
+        recordFlightEvent('auth', 'clicking_google_account_tile');
+        await dispatchTrustedOrHumanClick(clickRow, 'google_account_chooser');
       }
     }
 
-    // If an OAuth "Continue" / "Allow" confirmation screen is shown (with no password/2FA), click Continue
-    const hasPwdAfter = Array.from(document.querySelectorAll('input[type="password"]')).some((p) =>
-      isElementVisible(p)
-    );
-    if (!hasPwdAfter && !detectCaptchaOrOtpGate()) {
+    // Poll up to 2.6s in case an OAuth "Continue" / "Allow" confirmation screen renders next (with no password/2FA)
+    const consentPollStart = Date.now();
+    while (Date.now() - consentPollStart < 2600) {
+      await sleep(520);
+      const hasPwdAfter = Array.from(document.querySelectorAll('input[type="password"]')).some(
+        (p) => isElementVisible(p)
+      );
+      if (hasPwdAfter || detectCaptchaOrOtpGate()) {
+        showBanner(
+          'Complete Google verification once in this tab to finish portal login.',
+          'amber'
+        );
+        return { ok: false, reason: 'human_verification_needed' };
+      }
       const continueBtn = Array.from(
         document.querySelectorAll('#submit_approve_access, button, [role="button"]')
       ).find((b) => {
@@ -8328,7 +8495,8 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
         return /^(continue|allow|continue\s+as\s+.+)$/i.test(t.trim());
       });
       if (continueBtn) {
-        dispatchHumanClick(continueBtn);
+        recordFlightEvent('auth', 'clicking_google_oauth_continue');
+        await dispatchTrustedOrHumanClick(continueBtn, 'google_oauth_continue');
         return { ok: true, action: 'clicked_oauth_continue' };
       }
     }
@@ -8338,7 +8506,7 @@ if (!window.__ROLEPILOT_CONTENT_V220__) {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'EXT_PING') {
-      sendResponse({ ready: true, version: '2.2.0' });
+      sendResponse({ ready: true, version: '2.3.0' });
       return false;
     }
 

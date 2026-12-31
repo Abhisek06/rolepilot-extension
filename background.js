@@ -1,7 +1,9 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.2.0';
+const EXTENSION_VERSION = '2.3.0';
 const MAX_PARALLEL_PORTAL_LANES = 3;
+const MAX_PARALLEL_SCAN_LANES = 4;
+const MAX_CONCURRENT_SCAN_INGEST = 2;
 const MAX_JOB_APPLY_ATTEMPTS = 3;
 const DAILY_PORTAL_APPLY_CAP = 9;
 const DAILY_COMPANY_APPLY_CAP = 4;
@@ -9,8 +11,20 @@ const PER_JOB_WATCHDOG_MS = 115000;
 const DEBUGGER_IDLE_DETACH_MS = 16000;
 
 let autoScanCancelled = false;
-let currentAutoScanTabId = null;
+const activeAutoScanTabIds = new Set();
 let internalTabCreationsInFlight = 0;
+
+async function closeAllAutoScanTabs() {
+  const tabIds = Array.from(activeAutoScanTabIds);
+  activeAutoScanTabIds.clear();
+  for (const tid of tabIds) {
+    try {
+      await chrome.tabs.remove(tid);
+    } catch {
+      // already closed
+    }
+  }
+}
 
 const activeWorkers = new Map();
 const attemptedInCurrentBatch = new Set();
@@ -264,9 +278,17 @@ async function uploadFlightRecorderDiagnostic(rawReport, tabId = null, worker = 
         ? await captureActiveTabScreenshotIfVisible(tabId)
         : '';
 
+    const rawTimeline = Array.isArray(rawReport.timeline) ? rawReport.timeline : [];
+    const accTimeline = Array.isArray(worker?.accumulatedTimeline)
+      ? worker.accumulatedTimeline
+      : [];
+    const mergedTimeline =
+      accTimeline.length > rawTimeline.length ? accTimeline.slice(0, 75) : rawTimeline;
+
     const payload = {
       ...rawReport,
       extensionVersion: EXTENSION_VERSION,
+      timeline: mergedTimeline,
       redirectChain:
         Array.isArray(worker?.redirectChain) && worker.redirectChain.length > 0
           ? worker.redirectChain
@@ -990,6 +1012,7 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
     redirectedFromTabId: null,
     currentHost: extractHostKey(job.jobUrl),
     redirectChain: job.jobUrl ? [String(job.jobUrl).split('#')[0].slice(0, 350)] : [],
+    accumulatedTimeline: [],
     redirectWatchdogResets: 0,
     expectingChildTabUntil: 0,
     lastClickAt: 0,
@@ -1265,9 +1288,10 @@ function isGoogleOauthUrl(rawUrl = '') {
   if (!u) return false;
   return (
     u.includes('accounts.google.com') ||
-    /\/(oauth2?|auth\/google|accounts\/google\/login|sso\/google|oauth2\/authorization\/google)\b/.test(
+    /\/(oauth2?|auth\/google|google_auth|google_login|google-oauth|accounts\/google\/login|sso\/google|oauth2\/authorization\/google)\b/.test(
       u
-    )
+    ) ||
+    /[?&](provider|idp|connection)=google\b/.test(u)
   );
 }
 
@@ -1366,7 +1390,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 // Track child tabs/popups: keep worker on job tab when a Google OAuth popup opens, or transfer worker when an external company career/ATS tab opens (including rel="noopener" tabs)!
 chrome.tabs.onCreated.addListener(async (newTab) => {
   if (!newTab.id) return;
-  if (newTab.id === currentAutoScanTabId || findWorkerByTabId(newTab.id)) return;
+  if (activeAutoScanTabIds.has(newTab.id) || findWorkerByTabId(newTab.id)) return;
 
   const initialUrl = String(newTab.pendingUrl || newTab.url || '');
   if (/^(chrome(-extension)?|edge|devtools|view-source):\/\//i.test(initialUrl)) return;
@@ -1654,7 +1678,14 @@ function buildAutoScanPortalList(profile) {
       ) {
         continue;
       }
-      const cleanName = h.replace(/^(www|careers|jobs)\./, '').split('.')[0] || 'Career Site';
+      const cleanName =
+        h
+          .replace(
+            /^(?:(?:www|apply|careers|career|jobs|search|join|work|talent|recruiting|hire|hiring|boards|job-boards|global)\.)+/i,
+            ''
+          )
+          .replace(/\.eightfold\.ai$/i, '')
+          .split('.')[0] || 'Career Site';
       portals.push({
         label: `Career Site (${cleanName.charAt(0).toUpperCase() + cleanName.slice(1)})`,
         url: rawUrl,
@@ -1665,6 +1696,48 @@ function buildAutoScanPortalList(profile) {
   }
 
   return portals;
+}
+
+function deriveScanDomainBucket(rawUrl = '') {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+    if (h.includes('naukri.com')) return 'naukri.com';
+    if (h.includes('linkedin.com')) return 'linkedin.com';
+    if (h.includes('indeed.com')) return 'indeed.com';
+    if (h.includes('instahyre.com')) return 'instahyre.com';
+    if (h.includes('eightfold.ai')) return h; // distinct company subdomains on eightfold.ai
+    const parts = h.split('.');
+    return parts.length >= 2 ? parts.slice(-2).join('.') : h;
+  } catch {
+    return 'generic';
+  }
+}
+
+function partitionPortalsIntoDomainLanes(portals, maxLanes = MAX_PARALLEL_SCAN_LANES) {
+  const domainGroups = new Map();
+  for (const item of portals) {
+    const key = deriveScanDomainBucket(item?.url || '');
+    if (!domainGroups.has(key)) {
+      domainGroups.set(key, []);
+    }
+    domainGroups.get(key).push(item);
+  }
+
+  const sortedGroups = Array.from(domainGroups.values()).sort((a, b) => b.length - a.length);
+  const laneCount = Math.max(1, Math.min(maxLanes, sortedGroups.length || 1));
+  const lanes = Array.from({ length: laneCount }, () => []);
+
+  for (const group of sortedGroups) {
+    let lightestIdx = 0;
+    for (let i = 1; i < lanes.length; i += 1) {
+      if (lanes[i].length < lanes[lightestIdx].length) {
+        lightestIdx = i;
+      }
+    }
+    lanes[lightestIdx].push(...group);
+  }
+
+  return lanes.filter((l) => l.length > 0);
 }
 
 function waitForTabComplete(tabId, timeoutMs = 12000) {
@@ -1715,35 +1788,98 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
       ? explicitPortals.slice(0, 28)
       : buildAutoScanPortalList(synced.profile);
   const roleCount = normalizeAutoScanRoles(synced.profile?.targetRoles, 10).length;
+  const lanes = partitionPortalsIntoDomainLanes(portals, MAX_PARALLEL_SCAN_LANES);
 
   await setAutoScanState({
     autoScanRunning: true,
     autoScanError: false,
-    autoScanMessage: `Starting background scan across ${portals.length} portal searches (${roleCount} saved job title${roleCount === 1 ? '' : 's'})...`,
+    autoScanMessage: `Starting parallel scan across ${portals.length} portal searches in ${lanes.length} domain lanes (${roleCount} saved job title${roleCount === 1 ? '' : 's'})...`,
     autoScanProgress: { current: 0, total: portals.length, totalScanned: 0, totalQueued: 0 },
   });
 
+  let completedPortals = 0;
   let totalScanned = 0;
   let totalQueued = 0;
   const skippedNotes = [];
 
-  try {
-    for (let i = 0; i < portals.length; i += 1) {
-      if (autoScanCancelled) break;
-      const target = portals[i];
+  // Pipelined async Gemini batch filter queue so browser lanes never sit idle waiting on Gemini HTTP calls
+  const ingestQueue = [];
+  let scanningFinished = false;
+  let ingestWaiters = [];
 
-      await setAutoScanState({
-        autoScanRunning: true,
-        autoScanError: false,
-        autoScanMessage: `Background Auto-Scan (${i + 1}/${portals.length}): opening ${target.label}...`,
-        autoScanProgress: {
-          current: i + 1,
-          total: portals.length,
-          portal: target.label,
-          totalScanned,
-          totalQueued,
-        },
-      });
+  const wakeAllIngestWorkers = () => {
+    const waiters = ingestWaiters;
+    ingestWaiters = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
+  };
+
+  const waitForNextIngestItem = () =>
+    new Promise((resolve) => {
+      if (autoScanCancelled || scanningFinished || ingestQueue.length > 0) {
+        resolve();
+        return;
+      }
+      ingestWaiters.push(resolve);
+    });
+
+  const runIngestWorker = async () => {
+    while (!autoScanCancelled) {
+      if (ingestQueue.length === 0) {
+        if (scanningFinished) break;
+        await waitForNextIngestItem();
+        continue;
+      }
+      const batchItem = ingestQueue.shift();
+      if (!batchItem || autoScanCancelled) continue;
+
+      try {
+        const freshAuth = await findRolePilotAuth();
+        const resp = await fetch(`${freshAuth.appOrigin}/api/ingest/batch`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshAuth.idToken}`,
+            'X-Gemini-Api-Key': freshAuth.geminiApiKey,
+          },
+          body: JSON.stringify({
+            portal: batchItem.portal,
+            pageUrl: batchItem.pageUrl,
+            jobs: batchItem.jobs,
+          }),
+        });
+        const data = await resp.json();
+        if (resp.ok) {
+          totalQueued += Number(data.queuedCount || 0);
+          if (!autoScanCancelled) {
+            await setAutoScanState({
+              autoScanRunning: true,
+              autoScanError: false,
+              autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}): checked ${totalScanned} listings -> +${totalQueued} AI-verified matches queued...`,
+              autoScanProgress: {
+                current: completedPortals,
+                total: portals.length,
+                portal: batchItem.label,
+                totalScanned,
+                totalQueued,
+              },
+            });
+          }
+        }
+      } catch {
+        // non-fatal per-batch ingest failure
+      }
+    }
+  };
+
+  const runSingleDomainLane = async (lanePortals, laneIdx) => {
+    if (laneIdx > 0) {
+      await sleep(laneIdx * 380);
+    }
+    for (let j = 0; j < lanePortals.length; j += 1) {
+      if (autoScanCancelled) break;
+      const target = lanePortals[j];
 
       let tab = null;
       try {
@@ -1753,12 +1889,28 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         } finally {
           internalTabCreationsInFlight = Math.max(0, internalTabCreationsInFlight - 1);
         }
-        currentAutoScanTabId = tab.id || null;
-        if (!tab.id) continue;
+        if (!tab?.id) {
+          completedPortals += 1;
+          continue;
+        }
+        activeAutoScanTabIds.add(tab.id);
 
-        await waitForTabComplete(tab.id, 12000);
+        await setAutoScanState({
+          autoScanRunning: true,
+          autoScanError: false,
+          autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}, ${lanes.length} lanes): scanning ${target.label}...`,
+          autoScanProgress: {
+            current: completedPortals,
+            total: portals.length,
+            portal: target.label,
+            totalScanned,
+            totalQueued,
+          },
+        });
+
+        await waitForTabComplete(tab.id, 10500);
         if (autoScanCancelled) break;
-        await sleep(3800);
+        await sleep(2600);
         if (autoScanCancelled) break;
 
         await ensureContentScriptReady(tab.id);
@@ -1768,14 +1920,18 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
           autoScroll: true,
         });
 
-        if (scrapedList?.portalErrorPage && target.url.includes('naukri.com') && !autoScanCancelled) {
+        if (
+          scrapedList?.portalErrorPage &&
+          target.url.includes('naukri.com') &&
+          !autoScanCancelled
+        ) {
           try {
             const fallbackUrl = new URL(target.url);
             fallbackUrl.searchParams.delete('sort');
             await chrome.tabs.update(tab.id, { url: fallbackUrl.toString() });
-            await waitForTabComplete(tab.id, 12000);
+            await waitForTabComplete(tab.id, 10500);
             if (!autoScanCancelled) {
-              await sleep(3600);
+              await sleep(2600);
               await ensureContentScriptReady(tab.id);
               scrapedList = await chrome.tabs.sendMessage(tab.id, {
                 type: 'EXT_SCRAPE_JOB_LIST',
@@ -1788,12 +1944,15 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
           }
         }
 
+        activeAutoScanTabIds.delete(tab.id);
         try {
           await chrome.tabs.remove(tab.id);
         } catch {
           // already closed
         }
-        currentAutoScanTabId = null;
+        tab = null;
+
+        completedPortals += 1;
 
         if (scrapedList?.loginRequired) {
           skippedNotes.push(`${target.label} (sign in once in Chrome)`);
@@ -1807,57 +1966,62 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         if (jobs.length === 0) continue;
 
         totalScanned += jobs.length;
+        ingestQueue.push({
+          label: target.label,
+          portal: scrapedList.portal || target.label,
+          pageUrl: scrapedList.pageUrl || target.url,
+          jobs,
+        });
+        wakeAllIngestWorkers();
+
         await setAutoScanState({
-          autoScanMessage: `Background Auto-Scan (${i + 1}/${portals.length}): Gemini AI filtering ${jobs.length} roles from ${target.label}...`,
+          autoScanRunning: true,
+          autoScanError: false,
+          autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}): captured ${jobs.length} roles from ${target.label} (Gemini AI filtering in parallel)...`,
           autoScanProgress: {
-            current: i + 1,
+            current: completedPortals,
             total: portals.length,
             portal: target.label,
             totalScanned,
             totalQueued,
           },
         });
-
-        const freshAuth = await findRolePilotAuth();
-        const resp = await fetch(`${freshAuth.appOrigin}/api/ingest/batch`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${freshAuth.idToken}`,
-            'X-Gemini-Api-Key': freshAuth.geminiApiKey,
-          },
-          body: JSON.stringify({
-            portal: scrapedList.portal || target.label,
-            pageUrl: scrapedList.pageUrl || target.url,
-            jobs,
-          }),
-        });
-        const data = await resp.json();
-        if (resp.ok) {
-          totalQueued += Number(data.queuedCount || 0);
-        }
       } catch {
+        completedPortals += 1;
         if (tab?.id) {
+          activeAutoScanTabIds.delete(tab.id);
           try {
             await chrome.tabs.remove(tab.id);
           } catch {
             // ignore
           }
         }
-        currentAutoScanTabId = null;
       }
 
-      if (!autoScanCancelled && i < portals.length - 1) {
-        await sleep(randomBetween(4500, 7200));
+      // Per-domain human pacing inside this domain lane (max 1 active tab per domain!)
+      if (!autoScanCancelled && j < lanePortals.length - 1) {
+        await sleep(randomBetween(2100, 3300));
       }
     }
+  };
 
+  try {
+    const ingestWorkers = Array.from({ length: MAX_CONCURRENT_SCAN_INGEST }, () =>
+      runIngestWorker()
+    );
+    await Promise.all(lanes.map((lanePortals, idx) => runSingleDomainLane(lanePortals, idx)));
+    scanningFinished = true;
+    wakeAllIngestWorkers();
+    await Promise.all(ingestWorkers);
+
+    await closeAllAutoScanTabs();
     await syncQueueFromServer();
+    const uniqueSkipped = Array.from(new Set(skippedNotes));
     const skippedSuffix =
-      skippedNotes.length > 0 ? ` • Skipped: ${skippedNotes.join(', ')}` : '';
+      uniqueSkipped.length > 0 ? ` • Skipped: ${uniqueSkipped.join(', ')}` : '';
     const finalMsg = autoScanCancelled
-      ? `Browser Auto-Scan stopped (${totalScanned} checked, +${totalQueued} queued).`
-      : `Browser Auto-Scan complete! Checked ${totalScanned} listings across ${portals.length} portals -> +${totalQueued} AI-verified matches added to queue.${skippedSuffix}`;
+      ? `Parallel Auto-Scan stopped (${totalScanned} checked, +${totalQueued} queued).`
+      : `Parallel Auto-Scan complete! Checked ${totalScanned} listings across ${portals.length} portal searches (${lanes.length} parallel domain lanes) -> +${totalQueued} AI-verified matches added to queue.${skippedSuffix}`;
 
     await setAutoScanState({
       autoScanRunning: false,
@@ -1871,14 +2035,9 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
       },
     });
   } catch (err) {
-    if (currentAutoScanTabId) {
-      try {
-        await chrome.tabs.remove(currentAutoScanTabId);
-      } catch {
-        // ignore
-      }
-      currentAutoScanTabId = null;
-    }
+    scanningFinished = true;
+    wakeAllIngestWorkers();
+    await closeAllAutoScanTabs();
     await setAutoScanState({
       autoScanRunning: false,
       autoScanError: true,
@@ -2047,14 +2206,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       if (msg?.type === 'WEB_STOP_BROWSER_AUTOSCAN' || msg?.type === 'POPUP_STOP_AUTOSCAN') {
         autoScanCancelled = true;
-        if (currentAutoScanTabId) {
-          try {
-            await chrome.tabs.remove(currentAutoScanTabId);
-          } catch {
-            // ignore
-          }
-          currentAutoScanTabId = null;
-        }
+        await closeAllAutoScanTabs();
         await setAutoScanState({
           autoScanRunning: false,
           autoScanMessage: 'Browser Auto-Scan stopped.',
@@ -2158,6 +2310,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
               }, 800);
             }
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_RECORD_FLIGHT_EVENT') {
+        const worker =
+          (msg.applicationId ? findWorkerByAppId(msg.applicationId) : null) ||
+          (sender?.tab?.id ? findWorkerByTabId(sender.tab.id) : null);
+        if (worker && !worker.settled && msg.entry && typeof msg.entry === 'object') {
+          if (!Array.isArray(worker.accumulatedTimeline)) {
+            worker.accumulatedTimeline = [];
+          }
+          if (worker.accumulatedTimeline.length < 75) {
+            worker.accumulatedTimeline.push({
+              ...msg.entry,
+              detail: {
+                ...(msg.entry.detail || {}),
+                ...(worker.currentHost ? { workerHost: worker.currentHost } : {}),
+              },
+            });
           }
         }
         sendResponse({ ok: true });
@@ -2355,6 +2529,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             redirectedFromTabId: null,
             currentHost: extractHostKey(activeTab.url || ''),
             redirectChain: activeTab.url ? [activeTab.url] : [],
+            accumulatedTimeline: [],
             redirectWatchdogResets: 0,
             expectingChildTabUntil: 0,
             lastClickAt: 0,
