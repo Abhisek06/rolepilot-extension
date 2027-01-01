@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.11';
+const EXTENSION_VERSION = '2.3.12';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -1739,7 +1739,10 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
     worker = bestCandidate;
   }
 
-  if (!worker || worker.settled) return;
+  if (!worker || worker.settled) {
+    rememberUnclaimedTab(newTab, initialUrl);
+    return;
+  }
 
   const expectingSso = Date.now() < Number(worker.expectingGoogleSsoUntil || 0);
   if (
@@ -1756,6 +1759,12 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
     return;
   }
 
+  adoptChildTabForWorker(worker, newTab, initialUrl);
+});
+
+function adoptChildTabForWorker(worker, newTab, initialUrl) {
+  if (!worker || worker.settled || !newTab?.id) return false;
+  removeRecentUnclaimedTab(newTab.id);
   const oldTabId = worker.tabId;
   if (oldTabId) {
     void detachTabDebugger(oldTabId);
@@ -1828,7 +1837,137 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
       }
     }, 9000);
   }
-});
+  return true;
+}
+
+// Child tabs that opened while no worker claimed them (e.g. Chrome omitted openerTabId or another worker was
+// creating a tab at that instant). A worker that just clicked "Apply on company site" can claim them later.
+const recentUnclaimedTabs = [];
+
+function rememberUnclaimedTab(tab, initialUrl) {
+  if (!tab?.id) return;
+  removeRecentUnclaimedTab(tab.id);
+  recentUnclaimedTabs.push({
+    id: tab.id,
+    openerTabId: tab.openerTabId || null,
+    createdAt: Date.now(),
+    url: String(initialUrl || ''),
+  });
+  while (recentUnclaimedTabs.length > 20) recentUnclaimedTabs.shift();
+}
+
+function removeRecentUnclaimedTab(tabId) {
+  const idx = recentUnclaimedTabs.findIndex((t) => t.id === tabId);
+  if (idx >= 0) recentUnclaimedTabs.splice(idx, 1);
+}
+
+function isTabOwnedByAnyWorker(tabId) {
+  if (!tabId) return false;
+  if (activeAutoScanTabIds.has(tabId)) return true;
+  for (const w of activeWorkers.values()) {
+    if (w.settled) continue;
+    if (w.tabId === tabId || w.oauthPopupTabId === tabId || w.redirectedFromTabId === tabId) return true;
+  }
+  return false;
+}
+
+function isAdoptableCareerUrl(url) {
+  const u = String(url || '');
+  if (!u) return true; // still loading (about:blank / pending) — onUpdated will validate once it commits
+  if (/^about:blank/i.test(u)) return true;
+  if (!/^https?:\/\//i.test(u)) return false;
+  if (isRolePilotTabUrl(u) || isGoogleOauthUrl(u) || isIntermediateOauthHopUrl(u)) return false;
+  return true;
+}
+
+// Called when the worker's page clicked an external "Apply" and no child tab was adopted yet.
+async function tryAdoptPendingChildTab(worker, senderTabId) {
+  if (!worker || worker.settled || !senderTabId || worker.tabId !== senderTabId) return false;
+  const clickAt = Number(worker.lastClickAt || 0);
+  if (!clickAt || Date.now() - clickAt > 45000) return false;
+  const since = clickAt - 1500;
+
+  const candidates = recentUnclaimedTabs
+    .filter(
+      (t) =>
+        t.createdAt >= since &&
+        (t.openerTabId === senderTabId || (!t.openerTabId && t.createdAt <= clickAt + 20000)) &&
+        !isTabOwnedByAnyWorker(t.id)
+    )
+    .sort((a, b) => {
+      const ao = a.openerTabId === senderTabId ? 1 : 0;
+      const bo = b.openerTabId === senderTabId ? 1 : 0;
+      return bo - ao || b.createdAt - a.createdAt;
+    });
+
+  for (const c of candidates) {
+    const live = await chrome.tabs.get(c.id).catch(() => null);
+    if (!live) {
+      removeRecentUnclaimedTab(c.id);
+      continue;
+    }
+    const liveUrl = String(live.url || live.pendingUrl || c.url || '');
+    if (!isAdoptableCareerUrl(liveUrl)) continue;
+    return adoptChildTabForWorker(worker, live, liveUrl);
+  }
+
+  // Direct opener scan (covers tabs created before this service worker woke up).
+  try {
+    const all = await chrome.tabs.query({});
+    const direct = all
+      .filter((t) => t.id && t.openerTabId === senderTabId && !isTabOwnedByAnyWorker(t.id))
+      .filter((t) => isAdoptableCareerUrl(t.url || t.pendingUrl || ''))
+      .sort((a, b) => Number(b.id) - Number(a.id));
+    if (direct[0]) {
+      return adoptChildTabForWorker(worker, direct[0], String(direct[0].url || direct[0].pendingUrl || ''));
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+// The page reported it clicked an external Apply and is waiting for the company-site tab. Instead of waiting
+// for the 115s watchdog, actively look for the child tab, and settle with a clear note if nothing ever opened.
+function scheduleAwaitingPopupTabFollowUp(worker, senderTabId, info = {}) {
+  if (!worker || worker.settled || !senderTabId) return;
+  const startTabId = worker.tabId;
+  const startUrl = normalizeUrlForTabMatch(String(info.pageUrl || ''));
+  const token = Date.now();
+  worker.awaitingPopupToken = token;
+  const checkpoints = [1500, 4000, 8000, 14000, 22000];
+  checkpoints.forEach((delay, idx) => {
+    setTimeout(async () => {
+      if (worker.settled || worker.awaitingPopupToken !== token || worker.tabId !== startTabId) return;
+      if (await tryAdoptPendingChildTab(worker, senderTabId)) return;
+      if (idx < checkpoints.length - 1) return;
+      const live = await chrome.tabs.get(startTabId).catch(() => null);
+      if (!live) return;
+      const liveUrl = normalizeUrlForTabMatch(String(live.url || ''));
+      if (live.status !== 'complete' || (startUrl && liveUrl && liveUrl !== startUrl)) return; // navigated — onUpdated drives it
+      const href = String(info.href || '');
+      if (!worker.awaitingSameTabFallbackUsed && /^https?:\/\//i.test(href) && !isRolePilotTabUrl(href)) {
+        worker.awaitingSameTabFallbackUsed = true;
+        worker.lastTriggeredUrl = '';
+        worker.sameUrlRetries = 0;
+        refreshWorkerWatchdog(worker);
+        try {
+          await chrome.tabs.update(startTabId, { url: href });
+          return;
+        } catch {
+          // fall through to settle
+        }
+      }
+      await finishWorkerAndAdvance(worker, {
+        status: 'needs_human_click',
+        notes:
+          'Clicked "Apply on company site" but no company career tab opened (popup may be blocked) — tab left open for a manual click.',
+        closeTab: false,
+        skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
+      });
+    }, delay);
+  });
+}
 
 // Resume original career tab when Google OAuth tab/popup closes, or advance cleanly if user closes worker tab
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -2053,12 +2192,14 @@ function buildAutoScanPortalList(profile) {
 // Per-portal depth plan: how many result pages to walk and how far to scroll each page
 function deriveScanPagePlan(rawUrl = '') {
   const u = String(rawUrl || '').toLowerCase();
-  if (u.includes('linkedin.com/search/results/content')) return { maxPages: 1, scrollSteps: 8, maxOut: 45 };
-  if (u.includes('linkedin.com/jobs/search')) return { maxPages: 2, scrollSteps: 6, maxOut: 30 };
-  if (u.includes('naukri.com')) return { maxPages: 2, scrollSteps: 3, maxOut: 25 };
-  if (u.includes('indeed.com')) return { maxPages: 2, scrollSteps: 3, maxOut: 20 };
-  if (u.includes('instahyre.com')) return { maxPages: 1, scrollSteps: 6, maxOut: 30 };
-  return { maxPages: 1, scrollSteps: 4, maxOut: 30 };
+  // LinkedIn posts have no URL pagination, so they get a much deeper infinite scroll (and tolerate 3 idle steps while
+  // LinkedIn lazy-loads the next batch) instead of stopping after the first screen.
+  if (u.includes('linkedin.com/search/results/content')) return { maxPages: 1, scrollSteps: 16, maxOut: 80, idleStepLimit: 3 };
+  if (u.includes('linkedin.com/jobs/search')) return { maxPages: 3, scrollSteps: 8, maxOut: 40, idleStepLimit: 2 };
+  if (u.includes('naukri.com')) return { maxPages: 3, scrollSteps: 4, maxOut: 30, idleStepLimit: 2 };
+  if (u.includes('indeed.com')) return { maxPages: 3, scrollSteps: 4, maxOut: 30, idleStepLimit: 2 };
+  if (u.includes('instahyre.com')) return { maxPages: 1, scrollSteps: 10, maxOut: 45, idleStepLimit: 3 };
+  return { maxPages: 1, scrollSteps: 6, maxOut: 35, idleStepLimit: 2 };
 }
 
 // Next-page URL for portals with URL-based pagination (LinkedIn Jobs &start=, Naukri -N path suffix, Indeed &start=)
@@ -2323,6 +2464,7 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         deepScroll: true,
         maxScrollSteps: plan.scrollSteps,
         maxOut: plan.maxOut,
+        idleStepLimit: plan.idleStepLimit,
         targetRoles: scanTargetRoles,
       });
     } catch {
@@ -2847,10 +2989,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           }
         }
-        const transferred = Boolean(
+        let transferred = Boolean(
           worker && sender?.tab?.id && worker.tabId && worker.tabId !== sender.tab.id
         );
+        if (!transferred && sender?.tab?.id) {
+          const selfWorker = worker || findWorkerByTabId(sender.tab.id);
+          if (selfWorker && selfWorker.tabId === sender.tab.id) {
+            transferred = await tryAdoptPendingChildTab(selfWorker, sender.tab.id);
+          }
+        }
         sendResponse({ ok: true, transferred });
+        return;
+      }
+
+      if (msg?.type === 'CONTENT_AWAITING_POPUP_TAB') {
+        const tabId = sender?.tab?.id || null;
+        const worker =
+          (msg.applicationId ? findWorkerByAppId(msg.applicationId) : null) ||
+          (tabId ? findWorkerByTabId(tabId) : null);
+        if (worker && !worker.settled && tabId && worker.tabId === tabId) {
+          if (!worker.lastClickAt) worker.lastClickAt = Date.now();
+          scheduleAwaitingPopupTabFollowUp(worker, tabId, {
+            href: String(msg.href || ''),
+            pageUrl: String(msg.pageUrl || sender?.tab?.url || ''),
+          });
+        }
+        sendResponse({ ok: true });
         return;
       }
 
@@ -2859,6 +3023,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tabId) {
           sendResponse({ ok: false, error: 'Missing sender tabId' });
           return;
+        }
+        if (chrome.debugger && !attachedDebuggers.has(tabId)) {
+          // First attach shows a browser-wide debugging infobar that shrinks the viewport, so coordinates the
+          // page probed a moment ago are now shifted. Attach, let layout settle, and ask the page to re-probe.
+          const attachedNow = await ensureTabDebuggerAttached(tabId);
+          if (attachedNow) {
+            await sleep(450);
+            sendResponse({ ok: false, retry: true });
+            return;
+          }
         }
         const ok = await performCdpTrustedClick(tabId, msg.x, msg.y, Boolean(msg.doubleClick));
         sendResponse({ ok });
@@ -2933,8 +3107,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             status: msg.status,
             notes: msg.notes || '',
             missingQuestions: msg.missingQuestions || null,
-            closeTab: Boolean(msg.closeTab),
-            skipServerUpdate: Boolean(msg.skipServerUpdate),
+            // Never auto-close the tab the user manually ran "apply current tab" on.
+            closeTab: Boolean(msg.closeTab) && !worker.isManualRun,
+            skipServerUpdate: Boolean(
+              msg.skipServerUpdate || (worker.isManualRun && !worker.application?.id)
+            ),
             capEmployerToken: String(msg.capEmployerToken || ''),
           });
         } else if (msg.applicationId) {

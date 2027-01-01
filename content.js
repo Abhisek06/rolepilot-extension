@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.11
-if (!window.__ROLEPILOT_CONTENT_V2311__) {
-  const CONTENT_SCRIPT_VER = '2.3.11';
-  window.__ROLEPILOT_CONTENT_V2311__ = true;
+// Companion Content Script v2.3.12
+if (!window.__ROLEPILOT_CONTENT_V2312__) {
+  const CONTENT_SCRIPT_VER = '2.3.12';
+  window.__ROLEPILOT_CONTENT_V2312__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -551,6 +551,28 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
 
   let lastLoggedGateSignature = '';
 
+  // A reCAPTCHA/hCaptcha widget inside a job-alert / talent-community / newsletter / search form (e.g. the
+  // TalentBrew footer "Join our Talent Community" on careers.cargill.com) is NOT a gate on the job application.
+  function isNonBlockingCaptchaContext(node) {
+    if (!node) return false;
+    const ctx = node.closest?.(
+      'footer, [role="contentinfo"], form[role="search"], #talent-community, [id*="talent-community" i], [class*="talent-community" i], [id*="talentcommunity" i], [class*="talentcommunity" i], [id*="job-alert" i], [class*="job-alert" i], [id*="jobalert" i], [class*="jobalert" i], [id*="newsletter" i], [class*="newsletter" i], [id*="subscribe" i], [class*="subscribe" i], [class*="signup" i], [id*="signup" i]'
+    );
+    if (ctx) return true;
+    const form = node.closest?.('form, section');
+    if (form) {
+      const hasFileOrResume = Boolean(form.querySelector('input[type="file"]')) || /\b(resume|cv|cover\s*letter)\b/i.test(form.textContent || '');
+      const ftxt = (form.textContent || '').replace(/\s+/g, ' ').slice(0, 1500);
+      if (
+        !hasFileOrResume &&
+        /\b(job\s*alerts?|talent\s*(community|network|pool)|newsletter|subscribe|sign\s*up\s+for|stay\s+(connected|in\s+touch)|get\s+notified|join\s+our\s+(talent|community|network)|email\s+me\s+(similar\s+)?jobs)\b/i.test(ftxt)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function detectCaptchaOrOtpGate() {
     const captchaSelectors = [
       'iframe[src*="recaptcha"]',
@@ -575,6 +597,17 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
         const rect = node.getBoundingClientRect();
         if (src.includes('recaptcha') && rect.width <= 80 && rect.height <= 70) {
           continue;
+        }
+        if (isNonBlockingCaptchaContext(node)) {
+          continue;
+        }
+        // A bare .g-recaptcha / .h-captcha container only blocks once its checkbox/challenge iframe has rendered
+        if (node.tagName !== 'IFRAME') {
+          const innerFrame = Array.from(node.querySelectorAll('iframe')).find((f) => {
+            const fr = f.getBoundingClientRect();
+            return isElementVisible(f) && fr.width >= 150 && fr.height >= 50 && !/size=invisible/i.test(f.getAttribute('src') || '');
+          });
+          if (!innerFrame) continue;
         }
         return 'CAPTCHA challenge on page — waiting for human verification';
       }
@@ -1654,16 +1687,39 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
           probe = findUnobstructedClickPoint(el);
         }
 
-        if (probe.point) {
-          const cdpResp = await chrome.runtime
-            .sendMessage({
-              type: 'CONTENT_CDP_TRUSTED_CLICK',
-              x: probe.point.x,
-              y: probe.point.y,
-            })
-            .catch(() => null);
+        // Verify the hardware click actually landed on the intended element. The first debugger attach shows a
+        // browser-wide infobar that shrinks the viewport, so coordinates probed beforehand can hit the wrong spot.
+        for (let cdpAttempt = 0; cdpAttempt < 2 && probe.point; cdpAttempt += 1) {
+          let landed = false;
+          const onTrustedPress = (ev) => {
+            if (!ev.isTrusted) return;
+            try {
+              const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+              if (path.includes(el) || isSameOrRelatedClickTarget(el, ev.target)) landed = true;
+            } catch {
+              // ignore
+            }
+          };
+          window.addEventListener('mousedown', onTrustedPress, true);
+          window.addEventListener('pointerdown', onTrustedPress, true);
+          let cdpResp = null;
+          try {
+            cdpResp = await chrome.runtime
+              .sendMessage({
+                type: 'CONTENT_CDP_TRUSTED_CLICK',
+                x: probe.point.x,
+                y: probe.point.y,
+              })
+              .catch(() => null);
+            if (cdpResp?.ok && !landed) {
+              await new Promise((r) => setTimeout(r, 160));
+            }
+          } finally {
+            window.removeEventListener('mousedown', onTrustedPress, true);
+            window.removeEventListener('pointerdown', onTrustedPress, true);
+          }
 
-          if (cdpResp?.ok) {
+          if (cdpResp?.ok && landed) {
             recordFlightEvent('input', 'click_cdp_trusted', {
               hint: labelHint.slice(0, 60),
               tag: el.tagName?.toLowerCase() || '',
@@ -1672,7 +1728,23 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
             });
             return true;
           }
-        } else if (probe.hitEl) {
+          if (!cdpResp?.ok && !cdpResp?.retry) break;
+          recordFlightEvent('input', 'click_cdp_missed_reprobe', {
+            hint: labelHint.slice(0, 60),
+            attempt: cdpAttempt + 1,
+            freshAttach: Boolean(cdpResp?.retry),
+          });
+          await new Promise((r) => setTimeout(r, 260));
+          if (!el.isConnected) return true;
+          try {
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+          } catch {
+            // ignore
+          }
+          await new Promise((r) => setTimeout(r, 60));
+          probe = findUnobstructedClickPoint(el);
+        }
+        if (!probe.point && probe.hitEl) {
           recordFlightEvent('input', 'click_obstructed_fallback_dom', {
             hint: labelHint.slice(0, 60),
             obstructedBy: `${probe.hitEl.tagName?.toLowerCase() || ''}.${String(
@@ -8155,7 +8227,12 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
       };
     }
 
-    if (Array.isArray(analysis?.missingQuestions) && analysis.missingQuestions.length > 0) {
+    const deferredAiMissing =
+      Array.isArray(analysis?.missingQuestions) && analysis.missingQuestions.length > 0
+        ? analysis.missingQuestions
+        : null;
+    // Try the profile / Q&A vault / AI repair fill first; only pause when no repair rounds remain.
+    if (deferredAiMissing && repairAttempt >= 2) {
       const qSummary = analysis.missingQuestions
         .slice(0, 3)
         .map((q) => q.question)
@@ -8204,6 +8281,21 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
           status: 'needs_human_click',
           notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
           missingQuestions: postFill.missingQuestions,
+          closeTab: false,
+        };
+      }
+
+      if (!fixedAny && deferredAiMissing) {
+        const qSummary = deferredAiMissing
+          .slice(0, 3)
+          .map((q) => q.question)
+          .join('; ');
+        renderMissingDetailsOverlay(application, deferredAiMissing);
+        showBanner(`Missing mandatory detail: ${qSummary.slice(0, 90)}`, 'amber');
+        return {
+          status: 'needs_human_click',
+          notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+          missingQuestions: deferredAiMissing,
           closeTab: false,
         };
       }
@@ -8606,6 +8698,23 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
     await sleep(1200);
 
     return { attempted: true, status: 'awaiting_google_sso' };
+  }
+
+  // Returns the absolute http(s) URL an external "Apply on company site" anchor points to, or '' if the control
+  // is script-driven (button, javascript:, '#').
+  function resolveExternalApplyHref(el) {
+    try {
+      const a = el?.closest?.('a[href]') || el?.querySelector?.('a[href]') || null;
+      if (!a) return '';
+      const raw = String(a.getAttribute('href') || '').trim();
+      if (!raw || raw.startsWith('#') || /^javascript:/i.test(raw) || /^mailto:/i.test(raw)) return '';
+      const abs = new URL(raw, window.location.href).href;
+      if (!/^https?:/i.test(abs)) return '';
+      if (abs.split('#')[0] === window.location.href.split('#')[0]) return '';
+      return abs;
+    } catch {
+      return '';
+    }
   }
 
   async function checkPopupTabTransferred(application) {
@@ -9364,8 +9473,11 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
         }
 
         if (trigger.kind === 'external_redirect') {
-          // Wait up to 3.5s for external company-site popup tab or same-tab redirect across ALL portals (Indeed, Naukri, LinkedIn, Glassdoor)
-          for (let k = 0; k < 5; k += 1) {
+          // Wait for the external company-site popup tab (background actively adopts it) or a same-tab redirect
+          // across ALL portals (Indeed, Naukri, LinkedIn, Glassdoor). If nothing opened (popup blocked / click
+          // missed), follow a plain <a href> in this same tab instead of waiting for the watchdog.
+          const externalHref = resolveExternalApplyHref(trigger.el);
+          for (let k = 0; k < 6; k += 1) {
             await sleep(650);
             if (await checkPopupTabTransferred(application)) {
               return { status: 'awaiting_popup_tab' };
@@ -9374,12 +9486,22 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
             if (curDom && beforeClickDomain && curDom !== beforeClickDomain && redirectDepth < 2) {
               return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
             }
-            if (k === 1 && window.location.href === beforeClickUrl && trigger.el?.isConnected) {
+            if (window.location.href !== beforeClickUrl) continue;
+            if (k === 2 && externalHref) {
+              recordFlightEvent('phase_a', 'external_apply_same_tab_fallback', {
+                href: externalHref.split('?')[0].slice(0, 160),
+              });
+              showBanner('Company-site tab did not open — continuing to the career site in this tab...', 'green');
               await notifyBackgroundExpectingNavigation(application);
-              dispatchHumanClick(trigger.el);
+              window.location.assign(externalHref);
+              return { status: 'navigating_to_form' };
+            }
+            if (k === 2 && !externalHref && trigger.el?.isConnected) {
+              await notifyBackgroundExpectingNavigation(application);
+              await dispatchTrustedOrHumanClick(trigger.el, 'apply_retry:company_site');
             }
           }
-          return { status: 'awaiting_popup_tab' };
+          return { status: 'awaiting_popup_tab', popupHref: externalHref || '' };
         }
 
         if (host.includes('naukri.com')) {
@@ -9880,25 +10002,14 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
             activeTaggedMap
           );
 
-          if (
+          // Questions that appeared only after clicking Next (e.g. LinkedIn "years with PostgreSQL", "expected CTC
+          // in Lakhs", "notice period in days") are first answered from the profile / Q&A vault / AI via the repair
+          // fill below. Only pause for human input if that pass could not fill anything.
+          const aiMissingQuestions =
             Array.isArray(stepCheck?.analysis?.missingQuestions) &&
             stepCheck.analysis.missingQuestions.length > 0
-          ) {
-            const qSummary = stepCheck.analysis.missingQuestions
-              .slice(0, 3)
-              .map((q) => q.question)
-              .join('; ');
-            renderMissingDetailsOverlay(application, stepCheck.analysis.missingQuestions);
-            showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
-            return {
-              status: 'needs_human_click',
-              notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
-              missingQuestions: stepCheck.analysis.missingQuestions,
-              filledCount: totalFilled,
-              attachedCount: totalAttached,
-              closeTab: false,
-            };
-          }
+              ? stepCheck.analysis.missingQuestions
+              : null;
 
           let stepFixed = false;
           if (Array.isArray(stepCheck?.analysis?.fieldFixes)) {
@@ -9929,6 +10040,23 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
               status: 'needs_human_click',
               notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
               missingQuestions: repairFill.missingQuestions,
+              filledCount: totalFilled,
+              attachedCount: totalAttached,
+              closeTab: false,
+            };
+          }
+
+          if (!stepFixed && aiMissingQuestions) {
+            const qSummary = aiMissingQuestions
+              .slice(0, 3)
+              .map((q) => q.question)
+              .join('; ');
+            renderMissingDetailsOverlay(application, aiMissingQuestions);
+            showBanner(`Paused: needs personal detail (${qSummary.slice(0, 85)})`, 'amber');
+            return {
+              status: 'needs_human_click',
+              notes: `Missing required detail(s): ${qSummary}`.slice(0, 500),
+              missingQuestions: aiMissingQuestions,
               filledCount: totalFilled,
               attachedCount: totalAttached,
               closeTab: false,
@@ -10868,7 +10996,7 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
   }
 
   function clickLoadMoreResultsButton() {
-    const re = /^(show\s+more\s+results|see\s+more\s+results|load\s+more(\s+jobs|\s+results)?|show\s+more\s+jobs|see\s+more\s+jobs|view\s+more\s+jobs|more\s+jobs)$/i;
+    const re = /^(show\s+more\s+results|see\s+more\s+results|load\s+more(\s+jobs|\s+results|\s+posts)?|show\s+more\s+(jobs|posts)|see\s+more\s+(jobs|posts)|view\s+more\s+jobs|more\s+jobs)$/i;
     const candidates = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]')).slice(0, 400);
     for (const el of candidates) {
       if (!isElementVisible(el) || el.disabled) continue;
@@ -10885,13 +11013,78 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
     return false;
   }
 
+  const RESULT_CARD_SELECTOR = [
+    'div[data-urn*="urn:li:activity:"]',
+    'div[data-id*="urn:li:activity:"]',
+    'div[data-chameleon-result-urn]',
+    '.feed-shared-update-v2',
+    '[data-view-name="feed-full-update"]',
+    '[data-view-name="search-entity-result-content-post"]',
+    '.reusable-search__result-container',
+    'div[role="article"]',
+    'li[data-occludable-job-id]',
+    '.job-card-container',
+    '.srp-jobtuple-wrapper',
+    '.job_seen_beacon',
+  ].join(', ');
+
+  function findLastResultCard() {
+    const cards = Array.from(document.querySelectorAll(RESULT_CARD_SELECTOR)).filter((c) => {
+      const r = c.getBoundingClientRect();
+      return r.height > 20 && r.width > 100;
+    });
+    return cards.length ? cards[cards.length - 1] : null;
+  }
+
+  function isScrollableElement(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.clientHeight < 200 || el.scrollHeight <= el.clientHeight + 120) return false;
+    let oy = '';
+    try {
+      oy = window.getComputedStyle(el).overflowY;
+    } catch {
+      return false;
+    }
+    return oy === 'auto' || oy === 'scroll' || oy === 'overlay';
+  }
+
+  // Walk up from real result cards to find the element that actually scrolls (LinkedIn's 2026 search layout
+  // scrolls inside <main>/a workspace wrapper instead of window, so window.scrollBy() alone does nothing).
+  function findResultCardScrollAncestors() {
+    const out = [];
+    const cards = Array.from(document.querySelectorAll(RESULT_CARD_SELECTOR)).slice(-6);
+    for (const card of cards) {
+      let p = card.parentElement;
+      for (let d = 0; p && d < 25; d += 1, p = p.parentElement) {
+        if (isScrollableElement(p)) {
+          if (!out.includes(p)) out.push(p);
+          break;
+        }
+      }
+      if (out.length >= 2) break;
+    }
+    return out;
+  }
+
+  function scrollElementBy(el, dy) {
+    try {
+      el.scrollBy({ top: dy, behavior: 'instant' });
+    } catch {
+      el.scrollTop += dy;
+    }
+  }
+
   function findScrollableJobPanes() {
-    const panes = [];
+    const panes = findResultCardScrollAncestors();
     const preferred = document.querySelectorAll(
       '.jobs-search-results-list, .scaffold-layout__list, .scaffold-layout__list > div, [class*="jobs-search-results"], #mosaic-jobResults, .srp-jobtuple-list, [class*="results-list"]'
     );
-    const consider = [...preferred, ...Array.from(document.querySelectorAll('main div, section div, aside div')).slice(0, 600)];
-    const seen = new Set();
+    const consider = [
+      ...preferred,
+      ...Array.from(document.querySelectorAll('main, #workspace, [role="main"]')),
+      ...Array.from(document.querySelectorAll('main div, section div, aside div, body > div div')).slice(0, 900),
+    ];
+    const seen = new Set(panes);
     for (const el of consider) {
       if (seen.has(el)) continue;
       seen.add(el);
@@ -10911,9 +11104,10 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
   }
 
   async function deepScrollAndScrapeJobList(opts = {}) {
-    const maxSteps = Math.max(1, Math.min(10, Number(opts.maxScrollSteps || 5)));
-    const maxOut = Math.max(10, Math.min(80, Number(opts.maxOut || 40)));
-    const scrapeOpts = { maxOut: 80, targetRoles: opts.targetRoles || [] };
+    const maxSteps = Math.max(1, Math.min(18, Number(opts.maxScrollSteps || 5)));
+    const maxOut = Math.max(10, Math.min(90, Number(opts.maxOut || 40)));
+    const idleStepLimit = Math.max(2, Math.min(5, Number(opts.idleStepLimit || 2)));
+    const scrapeOpts = { maxOut: 90, targetRoles: opts.targetRoles || [] };
     const merged = new Map();
     let lastResult = null;
     let idleSteps = 0;
@@ -10948,28 +11142,38 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
       stepsRun += 1;
       const panes = findScrollableJobPanes();
       const subSteps = 2 + Math.floor(Math.random() * 2);
+      // 'instant' (not 'smooth'): smooth scrolling is driven by animation frames, which are paused in
+      // background tabs — the old smooth scroll silently never moved LinkedIn post results.
       for (let k = 0; k < subSteps; k += 1) {
-        const dy = Math.round(window.innerHeight * (0.38 + Math.random() * 0.22));
+        const dy = Math.round(window.innerHeight * (0.45 + Math.random() * 0.25));
         try {
-          window.scrollBy({ top: dy, behavior: 'smooth' });
+          window.scrollBy({ top: dy, behavior: 'instant' });
         } catch {
           window.scrollBy(0, dy);
         }
+        if (document.scrollingElement && document.scrollingElement !== document.documentElement) {
+          scrollElementBy(document.scrollingElement, dy);
+        }
         for (const pane of panes) {
-          try {
-            pane.scrollBy({ top: Math.round(pane.clientHeight * 0.45), behavior: 'smooth' });
-          } catch {
-            pane.scrollTop += Math.round(pane.clientHeight * 0.45);
-          }
+          scrollElementBy(pane, Math.round(pane.clientHeight * 0.55));
         }
         await sleep(260 + Math.floor(Math.random() * 260));
       }
-      await sleep(900 + Math.floor(Math.random() * 900));
+      // Bring the last loaded card fully into view so IntersectionObserver-based infinite loaders fire
+      const lastCard = findLastResultCard();
+      if (lastCard) {
+        try {
+          lastCard.scrollIntoView({ block: 'end', behavior: 'instant' });
+        } catch {
+          // ignore
+        }
+      }
+      await sleep(1000 + Math.floor(Math.random() * 900));
 
       const atBottom =
         window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 40 &&
         panes.every((pane) => pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40);
-      if (atBottom && loadMoreClicks < 3 && clickLoadMoreResultsButton()) {
+      if ((atBottom || step >= 1) && loadMoreClicks < 6 && clickLoadMoreResultsButton()) {
         loadMoreClicks += 1;
         await sleep(1500 + Math.floor(Math.random() * 900));
       }
@@ -10980,7 +11184,7 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
       if (res?.jobs?.length) lastResult = res;
       const added = mergeJobs(res);
       idleSteps = added === 0 ? idleSteps + 1 : 0;
-      if (idleSteps >= 2 || merged.size >= maxOut + 20) break;
+      if (idleSteps >= idleStepLimit || merged.size >= maxOut + 20) break;
     }
 
     try {
@@ -11217,6 +11421,7 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
               maxScrollSteps: msg.maxScrollSteps,
               maxOut: msg.maxOut,
               targetRoles: msg.targetRoles,
+              idleStepLimit: msg.idleStepLimit,
             });
             sendResponse(res);
           } catch (err) {
@@ -11267,10 +11472,23 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
             ? finalizeFlightRecorderReport(res, msg.application)
             : null;
 
-          if (msg.application?.id && isTerminalOutcome) {
+          if (res?.status === 'awaiting_popup_tab' && window === window.top) {
+            await chrome.runtime
+              .sendMessage({
+                type: 'CONTENT_AWAITING_POPUP_TAB',
+                applicationId: msg.application?.id || '',
+                href: res.popupHref || '',
+                pageUrl: window.location.href,
+              })
+              .catch(() => {});
+          }
+
+          // Manual "apply current tab" runs have no application id — still report terminal outcomes so the
+          // background worker settles (otherwise its watchdog later flags a false timeout after a real apply).
+          if (isTerminalOutcome && (msg.application?.id || window === window.top)) {
             await chrome.runtime.sendMessage({
               type: 'CONTENT_REPORT_STATUS',
-              applicationId: msg.application.id,
+              applicationId: msg.application?.id || '',
               status: res.status,
               notes: res.notes || '',
               missingQuestions: res.missingQuestions || null,
@@ -11298,10 +11516,10 @@ if (!window.__ROLEPILOT_CONTENT_V2311__) {
             notes: `Stuck on page error: ${errMsg.slice(0, 200)}`,
           };
           const diagnosticReport = finalizeFlightRecorderReport(crashRes, msg.application);
-          if (msg.application?.id) {
+          if (msg.application?.id || window === window.top) {
             await chrome.runtime.sendMessage({
               type: 'CONTENT_REPORT_STATUS',
-              applicationId: msg.application.id,
+              applicationId: msg.application?.id || '',
               status: 'needs_human_click',
               notes: crashRes.notes,
               closeTab: false,
