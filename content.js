@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.10
-if (!window.__ROLEPILOT_CONTENT_V2310__) {
-  const CONTENT_SCRIPT_VER = '2.3.10';
-  window.__ROLEPILOT_CONTENT_V2310__ = true;
+// Companion Content Script v2.3.11
+if (!window.__ROLEPILOT_CONTENT_V2311__) {
+  const CONTENT_SCRIPT_VER = '2.3.11';
+  window.__ROLEPILOT_CONTENT_V2311__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -417,7 +417,23 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       fieldDiv.appendChild(lbl);
 
       let control;
-      if (Array.isArray(q.options) && q.options.length > 0) {
+      if (Array.isArray(q.options) && (q.options.length > 12 || q.optionsTruncated)) {
+        // Long lists: searchable text box with suggestions (typing any value is allowed)
+        const listId = `rp-dl-${Math.random().toString(36).slice(2, 9)}`;
+        control = document.createElement('input');
+        control.type = 'text';
+        control.className = 'rp-input';
+        control.placeholder = `Type to search ${q.options.length}+ options…`;
+        control.setAttribute('list', listId);
+        const dl = document.createElement('datalist');
+        dl.id = listId;
+        for (const opt of q.options) {
+          const o = document.createElement('option');
+          o.value = opt;
+          dl.appendChild(o);
+        }
+        fieldDiv.appendChild(dl);
+      } else if (Array.isArray(q.options) && q.options.length > 0) {
         control = document.createElement('select');
         control.className = 'rp-select';
         const blank = document.createElement('option');
@@ -1882,6 +1898,14 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       const txt = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
       if (!txt) continue;
       if (/^(job alert|create alert|saved|cookie)/i.test(txt)) continue;
+      if (
+        /\b(successfully\s+uploaded|upload\s+successful|resume\s+uploaded|file\s+uploaded|autofill\s+complete|successfully\s+saved|changes\s+saved|job\s+moved\s+to\s+in\s+progress)\b/i.test(
+          txt
+        ) &&
+        !/\b(error|invalid|failed|required)\b/i.test(txt)
+      ) {
+        continue;
+      }
       pushErr(txt);
     }
 
@@ -1978,11 +2002,21 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
 
   function readComboboxCurrentDisplayValue(combo) {
     if (!combo) return '';
-    const isNoise = (s) =>
-      !s ||
-      /^(select|choose|--|please\s+select|select\s+an\s+option|type\s+to\s+search|search\.\.\.|none)$/i.test(
-        s
-      );
+    if (isWorkdayMultiSelectInput(combo)) {
+      const wdVal = readWorkdayMultiSelectDisplayValue(combo);
+      if (wdVal && combo.value) {
+        try {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          if (setter) setter.call(combo, '');
+          else combo.value = '';
+          combo.dispatchEvent(new InputEvent('input', { bubbles: true, data: '' }));
+        } catch {
+          // ignore
+        }
+      }
+      return wdVal;
+    }
+    const isNoise = (s) => !s || isSelectPlaceholderText(s);
     const cleanPill = (raw) =>
       String(raw || '')
         .replace(/^[×✕✖]\s*/g, '')
@@ -2236,7 +2270,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
           type: meta.kind || refEl.type || 'text',
           required: Boolean(meta.required),
           label: meta.label,
-          options: Array.isArray(meta.options) ? meta.options.slice(0, 25) : [],
+          options: Array.isArray(meta.options) ? meta.options.slice(0, 300) : [],
           currentValue: getTaggedControlCurrentValue(meta),
           fieldError: extractNearestFieldError(refEl),
           validationMessage: refEl.validationMessage || '',
@@ -2283,6 +2317,12 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         continue;
       }
       if (savedNorm === targetNorm) {
+        return String(savedA).trim();
+      }
+      const strippedLabel = String(labelText || '')
+        .replace(/^\[[^\]]+\]\s*/, '')
+        .replace(/\s*\([^)]{18,}\)\s*$/, '');
+      if (strippedLabel !== labelText && savedNorm === normalizeQuestionKey(strippedLabel)) {
         return String(savedA).trim();
       }
     }
@@ -2541,6 +2581,24 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
   const OTHER_UNIVERSITY_OPTION_REGEX =
     /^(other|others|other\s*[\/(\-–:].*|other\s+(university|universities|college|school|institution|institute)s?|not\s+listed|school\s+not\s+listed|university\s+not\s+listed|college\s+not\s+listed|institution\s+not\s+listed|unlisted|my\s+(school|university|college)\s+is\s+not\s+listed|none\s+of\s+the\s+above)$/i;
 
+  function clearReactSafeValue(input) {
+    if (!input || input.tagName === 'SELECT') return false;
+    try {
+      input.focus?.();
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(input, '');
+      else input.value = '';
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      input.dispatchEvent(new FocusEvent('blur'));
+      return (input.value || '') === '';
+    } catch {
+      return false;
+    }
+  }
+
   function setReactSafeValue(input, value, fieldLabel = '') {
     if (!input || value === undefined || value === null || String(value) === '') return false;
     try {
@@ -2611,8 +2669,14 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     }
     input.dispatchEvent(new InputEvent('input', { bubbles: true, data: strVal }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    if (!shouldCheckTypeahead(input, fieldLabel)) {
+    if (!shouldCheckTypeahead(input, fieldLabel) && !isWorkdayMultiSelectInput(input)) {
       input.dispatchEvent(new Event('blur', { bubbles: true }));
+      try {
+        input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      } catch {
+        // ignore
+      }
+      input.blur?.();
     }
     return Boolean(input.value || strVal);
   }
@@ -2728,6 +2792,44 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     return true;
   }
 
+  function isSelectPlaceholderText(raw = '') {
+    const t = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!t) return true;
+    return /^[-–—.\s]*(select(\s+(one|an?\s+option|value|item|country|state|type|source))?|choose(\s+(one|an?\s+option))?|please\s+(select|choose)|type\s+to\s+(search|add.*)|search|none|not\s+selected)[-–—.\s]*$/i.test(
+      t
+    );
+  }
+
+  function normalizeLinkedInUrlClient(raw = '') {
+    let u = String(raw || '').trim().replace(/[\u2010-\u2015\u2212]/g, '-');
+    if (!u || !/linkedin\.com/i.test(u)) return u;
+    if (!/^https?:\/\//i.test(u)) u = `https://${u.replace(/^\/+/, '')}`;
+    u = u.replace(/^http:\/\//i, 'https://');
+    u = u.replace(/^https:\/\/linkedin\.com(\b|\/)/i, 'https://www.linkedin.com$1');
+    return u;
+  }
+
+  function isWorkdayMultiSelectInput(el) {
+    return Boolean(el?.closest?.('[data-automation-id="multiSelectContainer"]'));
+  }
+
+  function readWorkdayMultiSelectDisplayValue(el) {
+    const box = el?.closest?.('[data-automation-id="multiSelectContainer"]');
+    if (!box) return '';
+    const pills = Array.from(
+      box.querySelectorAll('[data-automation-id="selectedItem"] [data-automation-id="promptOption"], [data-automation-id="selectedItem"]')
+    )
+      .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (pills.length > 0) return Array.from(new Set(pills)).join(', ').slice(0, 140);
+    const ariaInst = (
+      box.querySelector('[data-automation-id="promptAriaInstruction"]')?.textContent || ''
+    ).trim();
+    const m = ariaInst.match(/^([1-9]\d*)\s+items?\s+selected(?:,\s*(.+))?$/i);
+    if (m) return (m[2] || `${m[1]} selected`).trim().slice(0, 140);
+    return '';
+  }
+
   function getVisiblePopupOptions() {
     const nodes = queryAllDeep(
       document,
@@ -2735,6 +2837,13 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     ).filter((n) => {
       if (!isElementVisible(n)) return false;
       if (n.getAttribute?.('aria-disabled') === 'true') return false;
+      // Exclude Workday already-selected chips (<ul role="listbox" data-automation-id="selectedItemList">)
+      if (
+        n.getAttribute?.('data-automation-id') === 'selectedItem' ||
+        n.closest?.('[data-automation-id="selectedItemList"], [data-automation-id="selectedItem"], ul[aria-label="items selected"]')
+      ) {
+        return false;
+      }
       const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
       if (
         !t ||
@@ -2891,6 +3000,53 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       .slice(0, 140);
   }
 
+  // Dropdown popups are often virtualized / scroll-limited (only the first ~10-40 options are in the DOM).
+  // Scroll the popup's own scroll container to gather the FULL option list for Gemini + Human Input.
+  async function collectPopupOptionTextsExhaustive(initialNodes = null, maxItems = 300) {
+    const textOf = (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim();
+    const seen = new Set();
+    const out = [];
+    const addAll = (nodes) => {
+      for (const n of nodes) {
+        const t = textOf(n);
+        if (!t || t.length > 140) continue;
+        const k = t.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(t);
+      }
+    };
+    let nodes = initialNodes || getVisiblePopupOptions();
+    addAll(nodes);
+    if (nodes.length === 0) return out;
+    let scroller = null;
+    let cur = nodes[0].parentElement;
+    for (let depth = 0; cur && depth < 8; depth += 1, cur = cur.parentElement) {
+      const st = window.getComputedStyle(cur);
+      if (/(auto|scroll)/.test(st.overflowY) && cur.scrollHeight > cur.clientHeight + 8) {
+        scroller = cur;
+        break;
+      }
+    }
+    if (!scroller) return out.slice(0, maxItems);
+    const startTop = scroller.scrollTop;
+    let idle = 0;
+    for (let step = 0; step < 40 && out.length < maxItems && idle < 3; step += 1) {
+      const before = out.length;
+      const prevTop = scroller.scrollTop;
+      scroller.scrollTop = prevTop + Math.max(120, scroller.clientHeight * 0.9);
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await sleep(90);
+      addAll(getVisiblePopupOptions());
+      if (out.length === before && scroller.scrollTop === prevTop) idle += 2;
+      else if (out.length === before) idle += 1;
+      else idle = 0;
+    }
+    scroller.scrollTop = startTop;
+    scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    return out.slice(0, maxItems);
+  }
+
   async function readListboxButtonOptions(lbEl) {
     if (!lbEl) return [];
     if (lbEl.classList?.contains('select2-container')) {
@@ -2902,7 +3058,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         return Array.from(prevSel.options)
           .map((o) => o.text.trim())
           .filter((t) => t && !/^(select|choose|--|please select|none)$/i.test(t))
-          .slice(0, 40);
+          .slice(0, 300);
       }
     }
 
@@ -2911,14 +3067,13 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     dispatchHumanClick(openTarget);
     await sleep(220);
 
-    const optNodes = getVisiblePopupOptions();
-    const texts = Array.from(
-      new Set(
-        optNodes
-          .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
-          .filter((t) => t && t.length <= 140)
-      )
-    ).slice(0, 40);
+    let optNodes = getVisiblePopupOptions();
+    if (optNodes.length === 0) {
+      await dispatchTrustedOrHumanClick(openTarget, 'listbox_preview_open');
+      await sleep(240);
+      optNodes = getVisiblePopupOptions();
+    }
+    const texts = await collectPopupOptionTextsExhaustive(optNodes, 300);
 
     openTarget.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
@@ -2933,6 +3088,40 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       await sleep(60);
     }
     return texts;
+  }
+
+  async function scrollPopupToFindOption(targetValue, combinedDesc = '') {
+    const nodes = getVisiblePopupOptions();
+    if (nodes.length === 0) return null;
+    let scroller = null;
+    let cur = nodes[0].parentElement;
+    for (let depth = 0; cur && depth < 8; depth += 1, cur = cur.parentElement) {
+      const st = window.getComputedStyle(cur);
+      if (/(auto|scroll)/.test(st.overflowY) && cur.scrollHeight > cur.clientHeight + 8) {
+        scroller = cur;
+        break;
+      }
+    }
+    if (!scroller) return null;
+    scroller.scrollTop = 0;
+    for (let step = 0; step < 45; step += 1) {
+      const hit = findBestPopupOptionMatch(getVisiblePopupOptions(), targetValue, combinedDesc);
+      if (hit) {
+        try {
+          hit.scrollIntoView({ block: 'nearest' });
+        } catch {
+          // ignore
+        }
+        await sleep(60);
+        return findBestPopupOptionMatch(getVisiblePopupOptions(), targetValue, combinedDesc) || hit;
+      }
+      const prevTop = scroller.scrollTop;
+      scroller.scrollTop = prevTop + Math.max(120, scroller.clientHeight * 0.9);
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await sleep(90);
+      if (scroller.scrollTop === prevTop) break;
+    }
+    return null;
   }
 
   async function selectListboxButtonOption(lbEl, targetValue, fieldLabel = '') {
@@ -2951,7 +3140,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
           : lbEl.parentElement?.querySelector('select');
       if (prevSel && setReactSafeValue(prevSel, targetValue, fieldLabel)) {
         const afterTxt = getListboxButtonCurrentValue(lbEl);
-        if (afterTxt && !/^(select|choose|--|please select)/i.test(afterTxt)) {
+        if (afterTxt && !isSelectPlaceholderText(afterTxt)) {
           return true;
         }
       }
@@ -2990,6 +3179,11 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       }
     }
 
+    // Virtualized / scroll-limited popups: scroll the option list to find the target (e.g. "India" far down a country list)
+    if (!pickNode) {
+      pickNode = await scrollPopupToFindOption(targetValue, combinedDesc);
+    }
+
     if (pickNode) {
       await dispatchTrustedOrHumanClick(pickNode, `listbox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
@@ -3024,7 +3218,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
   }
 
   async function readComboboxOptionsPreview(comboEl) {
-    if (!comboEl) return [];
+    if (!comboEl || isWorkdayMultiSelectInput(comboEl)) return [];
     const searchInput = resolveComboboxSearchInput(comboEl);
     const ctrlId =
       comboEl.getAttribute('aria-controls') ||
@@ -3043,7 +3237,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         )
           .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
           .filter((t) => t && !/^(no\s+options|no\s+results|loading)/i.test(t));
-        if (existing.length > 0) return existing.slice(0, 40);
+        if (existing.length > 0) return Array.from(new Set(existing)).slice(0, 300);
       }
     }
 
@@ -3062,13 +3256,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       optNodes = getVisiblePopupOptions();
     }
 
-    const texts = Array.from(
-      new Set(
-        optNodes
-          .map((n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim())
-          .filter((t) => t && t.length <= 140)
-      )
-    ).slice(0, 40);
+    const texts = await collectPopupOptionTextsExhaustive(optNodes, 300);
 
     (searchInput || comboEl).dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
@@ -3140,8 +3328,115 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     return nodes;
   }
 
+  async function selectWorkdayMultiSelectOption(comboEl, targetValue, fieldLabel = '') {
+    const box = comboEl?.closest?.('[data-automation-id="multiSelectContainer"]');
+    const inp = resolveComboboxSearchInput(comboEl) || box?.querySelector('input');
+    if (!box || !inp || !targetValue) return false;
+
+    const beforeSelected = readWorkdayMultiSelectDisplayValue(inp);
+    const isReferral = /\b(how\s+did\s+you\s+hear|referral\s+source|source)\b/i.test(
+      `${fieldLabel} ${inp.id || ''}`
+    );
+    const queries = [];
+    const pushQ = (q) => {
+      const clean = String(q || '').trim();
+      if (clean && !queries.some((x) => x.toLowerCase() === clean.toLowerCase())) queries.push(clean);
+    };
+    for (const part of String(targetValue).split(/[,;/]/)) pushQ(part);
+    if (isReferral) {
+      for (const fb of ['LinkedIn', 'Job Board', 'Website', 'Online']) pushQ(fb);
+    }
+
+    const pressEnterOnInput = async (term) => {
+      try {
+        inp.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+      } catch {
+        // ignore
+      }
+      await sleep(40);
+      const rect = inp.getBoundingClientRect();
+      let cdpOk = false;
+      if (window === window.top && rect.width >= 6 && rect.height >= 6) {
+        const resp = await chrome.runtime
+          .sendMessage({
+            type: 'CONTENT_CDP_TRUSTED_TYPE',
+            x: Math.round(rect.left + Math.min(rect.width / 2, 50)),
+            y: Math.round(rect.top + rect.height / 2),
+            text: term,
+            clearExisting: true,
+            pressEnter: true,
+          })
+          .catch(() => null);
+        cdpOk = Boolean(resp?.ok);
+      }
+      if (!cdpOk) {
+        await typeIntoComboboxInput(inp, term);
+        for (const evType of ['keydown', 'keypress', 'keyup']) {
+          inp.dispatchEvent(
+            new KeyboardEvent(evType, {
+              key: 'Enter',
+              code: 'Enter',
+              keyCode: 13,
+              which: 13,
+              bubbles: true,
+            })
+          );
+        }
+      }
+      await sleep(520);
+    };
+
+    const combinedDesc = `${fieldLabel} ${getFieldDescriptor(inp)}`;
+    for (const q of queries.slice(0, 4)) {
+      await pressEnterOnInput(q);
+      for (let depth = 0; depth < 3; depth += 1) {
+        const opts = getVisiblePopupOptions();
+        if (opts.length === 0) break;
+        const pick =
+          findBestPopupOptionMatch(opts, q, combinedDesc) ||
+          findBestPopupOptionMatch(opts, targetValue, combinedDesc) ||
+          opts[0];
+        if (!pick) break;
+        const clickNode = pick.closest?.('[data-automation-id="menuItem"], [role="option"]') || pick;
+        await dispatchTrustedOrHumanClick(clickNode, `wd_multiselect_opt:${fieldLabel.slice(0, 24)}`);
+        await sleep(420);
+        const nowVal = readWorkdayMultiSelectDisplayValue(inp);
+        if (nowVal && nowVal !== beforeSelected) {
+          document.body?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          return true;
+        }
+      }
+    }
+
+    // Fallback: click promptIcon to browse top-level categories (e.g. "Job Board" -> "LinkedIn")
+    const promptIcon = box.querySelector('[data-automation-id="promptIcon"]');
+    if (promptIcon && isElementVisible(promptIcon)) {
+      await typeIntoComboboxInput(inp, '');
+      await dispatchTrustedOrHumanClick(promptIcon, `wd_prompt_icon:${fieldLabel.slice(0, 22)}`);
+      await sleep(450);
+      for (let depth = 0; depth < 3; depth += 1) {
+        const opts = getVisiblePopupOptions();
+        if (opts.length === 0) break;
+        const pick =
+          findBestPopupOptionMatch(opts, targetValue, combinedDesc) ||
+          (isReferral ? findBestPopupOptionMatch(opts, 'LinkedIn', combinedDesc) || findBestPopupOptionMatch(opts, 'Job Board', combinedDesc) : null) ||
+          opts[0];
+        if (!pick) break;
+        const clickNode = pick.closest?.('[data-automation-id="menuItem"], [role="option"]') || pick;
+        await dispatchTrustedOrHumanClick(clickNode, `wd_browse_opt:${fieldLabel.slice(0, 24)}`);
+        await sleep(420);
+        const nowVal = readWorkdayMultiSelectDisplayValue(inp);
+        if (nowVal && nowVal !== beforeSelected) return true;
+      }
+    }
+    return Boolean(readWorkdayMultiSelectDisplayValue(inp));
+  }
+
   async function selectCustomComboboxOption(comboEl, targetValue, fieldLabel = '') {
     if (!comboEl || !targetValue) return false;
+    if (isWorkdayMultiSelectInput(comboEl)) {
+      return selectWorkdayMultiSelectOption(comboEl, targetValue, fieldLabel);
+    }
     try {
       comboEl.scrollIntoView?.({ block: 'center', behavior: 'instant' });
     } catch {
@@ -3413,14 +3708,162 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     return cleaned.length >= 3 && cleaned.length <= 240 ? cleaned : '';
   }
 
+  function getRepeatablePanelContext(el) {
+    if (!el) return null;
+    const localRoot = queryRootForElement(el);
+    let panelEl = null;
+    let cur = el.parentElement;
+    for (let d = 0; d < 12 && cur && cur !== document.body; d += 1, cur = cur.parentElement) {
+      const ariaLblBy = cur.getAttribute?.('aria-labelledby') || '';
+      const autoId = cur.getAttribute?.('data-automation-id') || '';
+      if (
+        /(work[-_\s]*experience|education)[-_\s]*\d+[-_\s]*panel/i.test(ariaLblBy) ||
+        /^(workExperience|education)[-\d]*$/i.test(autoId)
+      ) {
+        panelEl = cur;
+        break;
+      }
+      const h = cur.querySelector?.(':scope > h4, :scope > h5, :scope > div > h4, :scope > div > h5');
+      const ht = (h?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/^(work\s+experience|experience|education)\s+\d+\b/i.test(ht)) {
+        panelEl = cur;
+        break;
+      }
+    }
+
+    const idMatch = String(el.id || '').match(/^(workExperience|education)-(\d+)--/i);
+    if (!panelEl && !idMatch) return null;
+
+    const scope = panelEl || el.closest?.('[role="group"], section, fieldset') || el.parentElement;
+    const headingNode =
+      (panelEl?.getAttribute?.('aria-labelledby')
+        ? (typeof localRoot.getElementById === 'function'
+            ? localRoot.getElementById(panelEl.getAttribute('aria-labelledby'))
+            : null) || document.getElementById(panelEl.getAttribute('aria-labelledby'))
+        : null) || scope?.querySelector?.('h4, h5');
+    const heading = (headingNode?.textContent || '').replace(/\s+/g, ' ').trim();
+    const kind =
+      /^education/i.test(heading) || /^education/i.test(idMatch?.[1] || '') ? 'education' : 'work';
+    const idxFromHeading = Number(heading.match(/(\d+)/)?.[1] || 0);
+    let index = idxFromHeading;
+    if (!index && panelEl?.parentElement) {
+      const sibPanels = Array.from(
+        panelEl.parentElement.querySelectorAll(':scope > [role="group"][aria-labelledby*="-panel" i]')
+      );
+      const pos = sibPanels.indexOf(panelEl);
+      if (pos >= 0) index = pos + 1;
+    }
+    if (!index) index = 1;
+
+    const readVal = (sel) => {
+      const inp = scope?.querySelector?.(sel);
+      return (inp?.value || '').replace(/\s+/g, ' ').trim();
+    };
+    const readYear = (token) => {
+      const disp = scope?.querySelector?.(
+        `[id*="${token}" i][data-automation-id="dateSectionYear-display"], [data-automation-id*="${token}" i] [data-automation-id="dateSectionYear-display"]`
+      );
+      const dt = (disp?.textContent || '').trim();
+      if (/^(19|20)\d{2}$/.test(dt)) return dt;
+      const inp = scope?.querySelector?.(
+        `input[id*="${token}" i][data-automation-id="dateSectionYear-input"], [data-automation-id*="${token}" i] input[data-automation-id="dateSectionYear-input"]`
+      );
+      const iv = (inp?.value || '').trim();
+      return /^(19|20)\d{2}$/.test(iv) ? iv : '';
+    };
+
+    const company = readVal('input[name="companyName"], input[id*="companyName" i], input[name*="company" i]');
+    const jobTitle = readVal('input[name="jobTitle"], input[id*="jobTitle" i], input[name*="title" i]');
+    const school = readVal('input[name="schoolName"], input[id*="school" i], [data-automation-id="formField-schoolItem"] input');
+    const degreeBtn = scope?.querySelector?.('[data-automation-id="formField-degree"] button');
+    const degree = degreeBtn && !isSelectPlaceholderText(degreeBtn.textContent || '')
+      ? (degreeBtn.textContent || '').replace(/\s+/g, ' ').trim()
+      : readVal('input[name*="degree" i]');
+    const startYear = readYear(kind === 'education' ? 'firstYearAttended' : 'startDate');
+    const endYear = readYear(kind === 'education' ? 'lastYearAttended' : 'endDate');
+
+    let prefix = heading || (kind === 'education' ? `Education ${index}` : `Work Experience ${index}`);
+    if (kind === 'work' && (company || jobTitle)) {
+      prefix = `${prefix}: ${[jobTitle, company ? `at ${company}` : ''].filter(Boolean).join(' ')}`;
+    } else if (kind === 'education' && (school || degree)) {
+      prefix = `${prefix}: ${[degree, school ? `at ${school}` : ''].filter(Boolean).join(' ')}`;
+    }
+
+    return {
+      kind,
+      index,
+      heading,
+      prefix: prefix.slice(0, 120),
+      company,
+      jobTitle,
+      school,
+      degree,
+      startYear,
+      endYear,
+      panelEl: scope,
+    };
+  }
+
+  function extractCurrentEmployerFromResumeClient(profile = {}) {
+    const raw = String(profile?.resumeText || '');
+    if (!raw) return '';
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+
+    const stopSectionRe = /^(projects?|technical\s+skills?|skills?|education|achievements?|certifications?|publications?|awards?|extracurricular)/i;
+    const expHeaderIdx = lines.findIndex((l) =>
+      /^(work\s+experience|professional\s+experience|experience|employment\s+history)$/i.test(l)
+    );
+
+    const cleanCompanyLine = (line) => {
+      // Examples: "Google Software Engineer - II | |", "Software Engineer 2 | PhonePe | Bengaluru", "Google | May 2025 - Present"
+      const parts = line.split('|').map((p) => p.trim()).filter(Boolean);
+      const roleWordsRe = /\b(software|senior|staff|principal|lead|junior|associate|backend|frontend|full[\s-]*stack|data|ml|ai|cloud|devops|platform|systems?|member\s+of\s+technical\s+staff|sde|swe|mts|engineer(ing)?|developer|architect|analyst|consultant|scientist|manager|intern(ship)?)[-\s0-9ivx]*\b/gi;
+      if (parts.length >= 2) {
+        for (const part of parts.slice(0, 2)) {
+          if (!/^(software|senior|staff|lead|backend|frontend|full|member|sde|swe|mts|engineer|developer|intern)\b/i.test(part) && !/\b(19|20)\d{2}\b/.test(part)) {
+            const stripped = part.replace(roleWordsRe, ' ').replace(/[-–—,:]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (stripped.length >= 2 && stripped.length <= 45) return stripped;
+          }
+        }
+      }
+      const firstSeg = (parts[0] || line).replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+20\d{2}.*$/i, '').trim();
+      const stripped = firstSeg.replace(roleWordsRe, ' ').replace(/[-–—,:()]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return stripped.length >= 2 && stripped.length <= 45 ? stripped : '';
+    };
+
+    // 1. Explicit "Present" / "Current" / "Till Date" line inside Experience section
+    const startIdx = expHeaderIdx >= 0 ? expHeaderIdx + 1 : 0;
+    for (let i = startIdx; i < Math.min(lines.length, startIdx + 45); i += 1) {
+      if (expHeaderIdx >= 0 && stopSectionRe.test(lines[i])) break;
+      if (/\b(present|current|till\s*date)\b/i.test(lines[i]) && !/^[•*\-]/.test(lines[i])) {
+        const c = cleanCompanyLine(lines[i]) || (i > startIdx ? cleanCompanyLine(lines[i - 1]) : '');
+        if (c) return c;
+      }
+    }
+
+    // 2. First non-bullet entry line immediately after "Experience" heading (reverse-chronological resume standard, including LaTeX PDFs where dates stripped)
+    if (expHeaderIdx >= 0 && expHeaderIdx + 1 < lines.length) {
+      for (let i = expHeaderIdx + 1; i < Math.min(lines.length, expHeaderIdx + 5); i += 1) {
+        const line = lines[i];
+        if (stopSectionRe.test(line)) break;
+        if (/^[•*\-]/.test(line)) continue;
+        const c = cleanCompanyLine(line);
+        if (c) return c;
+      }
+    }
+    return '';
+  }
+
   function getCleanFieldLabel(el) {
     if (!el) return '';
     const localRoot = queryRootForElement(el);
     const candidates = [];
-    const isPlaceholderNoise = (txt) =>
-      /^(select|choose|--|please\s+select|select\s+one|select\s+an\s+option|type\s+to\s+search|search\.\.\.)$/i.test(
-        txt
-      );
+    const isPlaceholderNoise = (txt) => isSelectPlaceholderText(txt);
+    const isGenericDatePart = (txt) =>
+      /^(year|month|day|yyyy|mm|dd)\s*\*?$/i.test(String(txt || '').trim());
 
     if (el.id) {
       try {
@@ -3449,7 +3892,32 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       if (refText.trim()) candidates.push(refText);
     }
     const ariaLbl = el.getAttribute?.('aria-label');
-    if (ariaLbl && !isPlaceholderNoise(ariaLbl.trim())) candidates.push(ariaLbl);
+    const dateSubPart = ariaLbl && isGenericDatePart(ariaLbl) ? ariaLbl.trim() : '';
+    if (ariaLbl && !isPlaceholderNoise(ariaLbl.trim()) && !dateSubPart) {
+      candidates.push(ariaLbl);
+    }
+    // Workday segmented date spinbuttons live inside <div data-automation-id="formField-firstYearAttended"><fieldset><legend><label>From</label></legend>
+    if (dateSubPart) {
+      const dateFieldBox = el.closest?.('[data-automation-id*="formField-" i], fieldset');
+      const legendLbl = dateFieldBox?.querySelector?.('legend, label')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      const idToken = `${el.id || ''} ${dateFieldBox?.getAttribute?.('data-automation-id') || ''}`;
+      let semantic = '';
+      if (/firstYearAttended/i.test(idToken)) semantic = 'Start Year / First Year Attended';
+      else if (/lastYearAttended/i.test(idToken)) semantic = 'End or Graduation Year / Last Year Attended';
+      else if (/startDate/i.test(idToken)) semantic = 'Start Date';
+      else if (/endDate/i.test(idToken)) semantic = 'End Date';
+      const combinedDateLbl = [
+        legendLbl || semantic,
+        legendLbl && semantic && !legendLbl.toLowerCase().includes(semantic.split(' ')[0].toLowerCase())
+          ? `(${semantic})`
+          : '',
+        `— ${dateSubPart}`,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (combinedDateLbl.trim()) candidates.unshift(combinedDateLbl);
+      else candidates.push(dateSubPart);
+    }
     const parentLabel = el.closest?.('label');
     if (parentLabel && el.type !== 'radio') {
       const t = extractNodeTextExcludingControl(parentLabel, el);
@@ -3514,11 +3982,51 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     }
     if (el.name) candidates.push(el.name.replace(/[_-]+/g, ' '));
 
+    let chosen = '';
     for (const raw of candidates) {
       const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
-      if (cleaned.length >= 2 && !isPlaceholderNoise(cleaned)) return cleaned.slice(0, 260);
+      if (cleaned.length >= 2 && !isPlaceholderNoise(cleaned)) {
+        chosen = cleaned;
+        break;
+      }
     }
-    return '';
+    if (!chosen) return '';
+
+    // Append short field helper instructions (e.g. Greenhouse '#question_...-description': 'If you do not live in the United States or Australia, please select "N/A"')
+    let helperTxt = '';
+    if (el.id) {
+      const descEl =
+        (typeof localRoot.getElementById === 'function'
+          ? localRoot.getElementById(`${el.id}-description`)
+          : null) || document.getElementById(`${el.id}-description`);
+      if (descEl && isElementVisible(descEl)) {
+        helperTxt = (descEl.innerText || descEl.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+    }
+    if (!helperTxt) {
+      const fw = el.closest?.('.field-wrapper, .field, .application-field');
+      const qd = fw?.querySelector?.('.question-description');
+      if (qd && isElementVisible(qd) && countDistinctQuestionControls(fw) <= 1) {
+        helperTxt = (qd.innerText || qd.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+    }
+    if (
+      helperTxt &&
+      helperTxt.length >= 6 &&
+      helperTxt.length <= 170 &&
+      !/^(error|invalid|required|this field is required)/i.test(helperTxt) &&
+      !chosen.toLowerCase().includes(helperTxt.toLowerCase().slice(0, 20))
+    ) {
+      chosen = `${chosen} (${helperTxt})`;
+    }
+
+    // Prefix repeatable Work Experience / Education panel context so multi-job / multi-school fields never collide
+    const panelCtx = getRepeatablePanelContext(el);
+    if (panelCtx?.prefix && !chosen.startsWith('[')) {
+      chosen = `[${panelCtx.prefix}] ${chosen}`;
+    }
+
+    return chosen.slice(0, 260);
   }
 
   function getFieldDescriptor(el) {
@@ -3863,10 +4371,32 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
-    const combined = `${getFieldDescriptor(input)} ${autoId} ${ownLabel} ${boxHeading} ${modalHeading}`;
+    const localRoot = queryRootForElement(input);
+    const groupTexts = [];
+    let gAnc = input.parentElement;
+    for (let d = 0; d < 7 && gAnc && gAnc !== document.body; d += 1, gAnc = gAnc.parentElement) {
+      const gAuto = gAnc.getAttribute?.('data-automation-id') || '';
+      if (gAuto) groupTexts.push(gAuto);
+      const gAriaBy = gAnc.getAttribute?.('aria-labelledby') || '';
+      if (gAriaBy) {
+        groupTexts.push(gAriaBy);
+        for (const idPart of gAriaBy.split(/\s+/)) {
+          const refN =
+            (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(idPart) : null) ||
+            document.getElementById(idPart);
+          if (refN?.textContent) groupTexts.push(refN.textContent);
+        }
+      }
+      if (gAnc.matches?.('[role="group"], .file-upload, .field-wrapper')) {
+        const sibBtn = gAnc.querySelector?.('button[id*="resume" i], button[data-testid*="resume" i]');
+        if (sibBtn) groupTexts.push(sibBtn.id || sibBtn.getAttribute('data-testid') || 'resume');
+      }
+    }
+    const groupContext = groupTexts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    const combined = `${getFieldDescriptor(input)} ${autoId} ${ownLabel} ${boxHeading} ${modalHeading} ${groupContext}`;
 
-    const isExplicitResume = /\b(resume|cv|curriculum\s*vitae|autofill)\b/i.test(
-      `${ownLabel} ${input.name || ''} ${input.id || ''} ${autoId} ${boxHeading} ${modalHeading}`
+    const isExplicitResume = /\b(resume|cv|curriculum\s*vitae|autofill)|resumeattachments/i.test(
+      `${ownLabel} ${input.name || ''} ${input.id || ''} ${autoId} ${boxHeading} ${modalHeading} ${groupContext}`
     );
 
     // 1. Check strict MIME / extension compatibility from accept="" (never upload Resume.pdf into image/* inputs!)
@@ -4848,6 +5378,27 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     return '';
   }
 
+  function isCountryOfResidenceLabel(label = '') {
+    const l = String(label || '').toLowerCase();
+    if (/citizenship|nationality|passport|birth|born|visa|authori[sz]ed|sponsor/.test(l)) return false;
+    return /\b(country\s+of\s+(current\s+)?residen(ce|cy)|current(ly)?\s+(residing\s+)?country|country\s+(you\s+)?(currently\s+)?(live|reside|residing|based)|residing\s+country|country\s+of\s+living|home\s+country|country\s*\/\s*region|^country\s*\*?$|^country\s+\(|^select\s+(your\s+)?country\b|location\s*[-–:]?\s*country)\b/.test(
+      l.trim()
+    );
+  }
+
+  function inferHomeCountryClient(profile = {}) {
+    const city = extractCurrentLocationFromResumeClient(profile);
+    const blob = `${city} ${String(profile?.resumeText || '').slice(0, 1800)}`;
+    if (
+      inferIndianStateFromCity(city) ||
+      /\b(bengaluru|bangalore|hyderabad|pune|mumbai|gurugram|gurgaon|noida|delhi|chennai|kolkata|ahmedabad|kochi|cochin|jaipur|indore|chandigarh|coimbatore|india)\b/i.test(blob) ||
+      /^\+?91\b/.test(String(profile?.phone || '').trim())
+    ) {
+      return 'India';
+    }
+    return '';
+  }
+
   function detectEmployerApplicationCap() {
     const capRe =
       /(reached\s+the\s+maximum\s+number\s+of\s+(job\s+)?applications|limit\s+of\s+\d+\s+active\s+(job\s+)?applications|maximum\s+(number\s+of\s+)?active\s+applications|application\s+limit\s+(has\s+been\s+)?reached|you\s+can\s+only\s+have\s+\d+\s+active\s+applications)/i;
@@ -4958,10 +5509,18 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       return fullName;
     }
     if (/\bemail\b/.test(desc) && profile.email) return profile.email;
-    if (/\b(phone|mobile|contact number|telephone)\b/.test(desc) && profile.phone) {
+    if (
+      /\b(phone|mobile|contact number|telephone)\b/.test(desc) &&
+      !/\b(extension|ext\.?|device\s*type|phone\s*type|country\s*(phone\s*)?code|dial\s*code)\b/i.test(
+        `${cleanLabel} ${el.name || ''} ${el.id || ''}`
+      ) &&
+      profile.phone
+    ) {
       return profile.phone;
     }
-    if (/\blinkedin\b/.test(desc) && profile.linkedinUrl) return profile.linkedinUrl;
+    if (/\blinkedin\b/.test(desc) && profile.linkedinUrl) {
+      return normalizeLinkedInUrlClient(profile.linkedinUrl);
+    }
     if (/\bgithub\b/.test(desc) && profile.githubUrl) return profile.githubUrl;
     if (/\b(portfolio|personal website|website url|personal site|blog url)\b/.test(desc)) {
       const site = profile.portfolioUrl || profile.githubUrl || '';
@@ -5174,13 +5733,15 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     // ------------------------------------------------------------------------
     const comboboxEls = queryAllDeep(
       root,
-      'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"]), .ant-select input:not([type="hidden"]):not([disabled]), .rc-select input:not([type="hidden"]):not([disabled]), input[class*="selection-search-input" i]:not([disabled])'
+      'input[role="combobox"]:not([disabled]), [role="combobox"]:not(input):not([aria-disabled="true"]), .ant-select input:not([type="hidden"]):not([disabled]), .rc-select input:not([type="hidden"]):not([disabled]), input[class*="selection-search-input" i]:not([disabled]), [data-automation-id="multiSelectContainer"] input:not([type="hidden"]):not([disabled])'
     ).filter(
       (el) =>
         !isNonApplicationChromeControl(el) &&
         (isElementVisible(el) ||
           isElementVisible(
-            el.closest?.('.ant-select, .rc-select, .select__control, [class*="select" i]')
+            el.closest?.(
+              '.ant-select, .rc-select, .select__control, [data-automation-id="multiSelectContainer"], [class*="select" i]'
+            )
           ))
     );
 
@@ -5191,7 +5752,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         handledElements.add(innerInput);
       }
       const comboWrapper = combo.closest?.(
-        '[role="combobox"], .ant-select, .rc-select, .select__control, [class*="select-selector" i]'
+        '[role="combobox"], .ant-select, .rc-select, .select__control, [data-automation-id="multiSelectContainer"], [class*="select-selector" i]'
       );
       if (comboWrapper) {
         handledElements.add(comboWrapper);
@@ -5211,10 +5772,8 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       if (
         sessionFilledEls.has(combo) ||
         (comboWrapper && sessionFilledEls.has(comboWrapper)) ||
-        (existingComboVal &&
-          !/^(select|choose|--|please\s+select|select\s+an\s+option|type\s+to\s+search)$/i.test(
-            existingComboVal
-          ))
+        (existingComboVal && !isSelectPlaceholderText(existingComboVal)) ||
+        (isWorkdayMultiSelectInput(combo) && !required && /\bskills\b/i.test(`${combo.id || ''} ${label}`))
       ) {
         taggedFieldMap.set(fieldId, {
           el: combo,
@@ -5256,6 +5815,24 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
           await humanPause(140, 300);
           continue;
         }
+      }
+
+      // Deterministic combobox shortcuts: Workday referral source, Country of Residence, State (N/A or Indian state)
+      let detComboTarget = '';
+      if (isWorkdayMultiSelectInput(combo) && /\b(how\s+did\s+you\s+hear|referral\s+source|source--source)\b/i.test(`${label} ${combo.id || ''}`)) {
+        detComboTarget = 'LinkedIn';
+      } else if (isCountryOfResidenceLabel(label)) {
+        detComboTarget = inferHomeCountryClient(profile);
+      } else if (/\bstate\b/i.test(label) && /do\s+not\s+live\s+in.*select\s*["']?n\/a/i.test(label) && inferHomeCountryClient(profile) === 'India') {
+        detComboTarget = 'N/A';
+      }
+      if (detComboTarget && (await selectCustomComboboxOption(combo, detComboTarget, label))) {
+        sessionFilledEls.add(combo);
+        if (comboWrapper) sessionFilledEls.add(comboWrapper);
+        filledCount += 1;
+        changedDropdownOrRadio = true;
+        await humanPause(140, 280);
+        continue;
       }
 
       unresolvedItems.push({
@@ -5320,9 +5897,7 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       if (
         sessionFilledEls.has(lbEl) ||
         (currentVal &&
-          !/^(select|choose|--|none|please\s+select|select\s+one|select\s+an\s+option)$/i.test(
-            currentVal
-          ) &&
+          !isSelectPlaceholderText(currentVal) &&
           currentVal.toLowerCase() !== label.toLowerCase())
       ) {
         taggedFieldMap.set(fieldId, {
@@ -5371,6 +5946,23 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         }
       }
 
+      let detLbTarget = '';
+      const lbProbe = `${label} ${lbEl.id || ''} ${lbEl.name || ''}`;
+      if (/\b(phone\s*(device\s*)?type|device\s*type)\b/i.test(lbProbe)) {
+        detLbTarget = options.find((o) => /\b(mobile|cell|cellular)\b/i.test(o)) || 'Mobile';
+      } else if (isCountryOfResidenceLabel(label)) {
+        detLbTarget = inferHomeCountryClient(profile);
+      } else if (/^(state|state\s*\*|province|state\/province)$/i.test(label.replace(/^\[[^\]]+\]\s*/, '').trim())) {
+        detLbTarget = inferIndianStateFromCity(extractCurrentLocationFromResumeClient(profile));
+      }
+      if (detLbTarget && (await selectListboxButtonOption(lbEl, detLbTarget, label))) {
+        sessionFilledEls.add(lbEl);
+        filledCount += 1;
+        changedDropdownOrRadio = true;
+        await humanPause(140, 280);
+        continue;
+      }
+
       unresolvedItems.push({
         fieldId,
         kind: 'listbox_button',
@@ -5384,6 +5976,26 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     // ------------------------------------------------------------------------
     // B. Standard Text / Search / Number / Date / Email / URL Inputs, Textareas & Native <select>
     // ------------------------------------------------------------------------
+    // Standalone Phone Extension self-heal (independent of handledElements / earlier sections):
+    // a previous run (or Workday autofill-from-resume) may have put the full phone number into "Phone Extension".
+    try {
+      const phDigitsAll = String(profile?.phone || '').replace(/\D/g, '');
+      if (phDigitsAll.length >= 7) {
+        for (const extEl of queryAllDeep(root, 'input[type="text"], input[type="tel"], input:not([type])')) {
+          const extProbe = `${extEl.id || ''} ${extEl.name || ''} ${extEl.getAttribute('data-automation-id') || ''} ${getCleanFieldLabel(extEl) || ''}`;
+          if (!/\b(phone\s*extension|extension)\b|--extension\b/i.test(extProbe)) continue;
+          const extDigits = (extEl.value || '').replace(/\D/g, '');
+          if (extDigits.length >= 7 && (extDigits === phDigitsAll || phDigitsAll.endsWith(extDigits) || extDigits.endsWith(phDigitsAll.slice(-10)))) {
+            clearReactSafeValue(extEl);
+            sessionFilledEls.add(extEl);
+            handledElements.add(extEl);
+          }
+        }
+      }
+    } catch (_) {
+      // best-effort
+    }
+
     const controls = queryAllDeep(
       root,
       'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select'
@@ -5419,17 +6031,70 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
 
       taggedFieldMap.set(fieldId, { el, kind, label, required, options });
 
+      const isDateSpinbutton =
+        el.getAttribute?.('role') === 'spinbutton' &&
+        /dateSection/i.test(`${el.id || ''} ${el.getAttribute?.('data-automation-id') || ''}`);
+      let spinDisplayText = '';
+      if (isDateSpinbutton) {
+        const sibDisp = el.parentElement?.querySelector?.('[data-automation-id$="-display"]');
+        spinDisplayText = (sibDisp?.textContent || el.value || '').trim();
+      }
+
+      // Clean up Phone Extension if a previous run filled the 10-digit phone number into it
+      if (
+        /\b(phone\s*extension|\bextension\b)/i.test(`${label} ${el.name || ''} ${el.id || ''}`) &&
+        profile?.phone &&
+        (() => {
+          const extDigits = (el.value || '').replace(/\D/g, '');
+          const phDigits = String(profile.phone).replace(/\D/g, '');
+          return (
+            extDigits.length >= 7 &&
+            phDigits.length >= 7 &&
+            (extDigits === phDigits || phDigits.endsWith(extDigits) || extDigits.endsWith(phDigits.slice(-10)))
+          );
+        })()
+      ) {
+        clearReactSafeValue(el);
+      }
+
       let alreadyHasValue =
         sessionFilledEls.has(el) ||
         (el.tagName === 'SELECT'
           ? Boolean(
               el.value &&
                 el.selectedIndex >= 0 &&
-                !/^(select|choose|--|please select|none|select an option)$/i.test(
-                  (el.options[el.selectedIndex]?.text || '').trim()
-                )
+                !isSelectPlaceholderText((el.options[el.selectedIndex]?.text || '').trim())
             )
-          : Boolean(el.value && el.value.trim().length > 0));
+          : isDateSpinbutton
+            ? Boolean(spinDisplayText && !/^(yyyy|mm|dd)$/i.test(spinDisplayText))
+            : Boolean(el.value && el.value.trim().length > 0));
+
+      // Self-heal broken Education From == To (e.g. both "2023" on a 4-year B.Tech degree)
+      if (
+        alreadyHasValue &&
+        !sessionFilledEls.has(el) &&
+        isDateSpinbutton &&
+        /firstYearAttended/i.test(el.id || '')
+      ) {
+        const pCtx = getRepeatablePanelContext(el);
+        if (pCtx?.kind === 'education' && pCtx.startYear && pCtx.startYear === pCtx.endYear) {
+          alreadyHasValue = false;
+        }
+      }
+
+      // Self-heal non-normalized LinkedIn URLs (e.g. https://linkedin.com/in/... missing www., rejected by Workday)
+      if (
+        alreadyHasValue &&
+        !sessionFilledEls.has(el) &&
+        /\blinkedin\b/i.test(desc) &&
+        el.tagName === 'INPUT'
+      ) {
+        const curLi = (el.value || '').trim();
+        const normLi = normalizeLinkedInUrlClient(curLi || profile?.linkedinUrl || '');
+        if ((normLi && curLi !== normLi) || extractNearestFieldError(el)) {
+          alreadyHasValue = false;
+        }
+      }
 
       // Override portal pre-filled today's date/month ("Dec 2026" / "2026-12" / "Present") on past Start Date / Joining Date fields!
       if (alreadyHasValue && !sessionFilledEls.has(el) && isPastStartDateField(`${label} ${desc}`)) {
@@ -5820,6 +6485,55 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         continue;
       }
 
+      // Deterministic "I currently work here" per repeatable Work Experience panel:
+      // Check ONLY on the candidate's actual current employer (e.g. Google), and UNCHECK on all past jobs (e.g. Morgan Stanley)!
+      const strippedCbLbl = lbl.replace(/^\[[^\]]+\]\s*/, '').trim();
+      const isCurrentlyWorkHere =
+        cb.name === 'currentlyWorkHere' ||
+        /currentlyWorkHere/i.test(cb.id || '') ||
+        /^(i\s+currently\s+work\s+here|currently\s+(working|employed)\s+here)\s*\*?$/i.test(strippedCbLbl);
+      if (isCurrentlyWorkHere) {
+        const pCtx = getRepeatablePanelContext(cb);
+        const curEmployer = extractCurrentEmployerFromResumeClient(profile);
+        let desiredCurrent = null;
+        if (pCtx?.kind === 'work') {
+          const panelCo = (pCtx.company || '').toLowerCase().trim();
+          const curCo = (curEmployer || '').toLowerCase().trim();
+          const isInternRole = /\bintern(ship)?\b/i.test(pCtx.jobTitle || '');
+          if (pCtx.endYear) {
+            desiredCurrent = false;
+          } else if (panelCo && curCo) {
+            const matchesCurrentCo =
+              panelCo === curCo ||
+              (curCo.length >= 4 && panelCo.includes(curCo)) ||
+              (panelCo.length >= 4 && curCo.includes(panelCo));
+            desiredCurrent = Boolean(matchesCurrentCo && pCtx.index === 1 && !isInternRole);
+          } else if (pCtx.index > 1) {
+            desiredCurrent = false;
+          }
+        }
+        if (desiredCurrent !== null) {
+          if (isChecked !== desiredCurrent) {
+            const assocLbl = findAssociatedLabelElement(cb);
+            await dispatchTrustedOrHumanClick(
+              assocLbl && isElementVisible(assocLbl) ? assocLbl : cb,
+              `currently_work_here:${desiredCurrent}`
+            );
+            await sleep(120);
+            const afterChecked =
+              cb.tagName === 'INPUT' ? Boolean(cb.checked) : cb.getAttribute('aria-checked') === 'true';
+            if (afterChecked !== desiredCurrent) {
+              setCheckboxControlState(cb, desiredCurrent);
+            }
+            changedDropdownOrRadio = true;
+            filledCount += 1;
+            await humanPause(120, 240);
+          }
+          sessionFilledEls.add(cb);
+          continue;
+        }
+      }
+
       const { groupBox, isMultiGroup, groupHeading, groupRequired } = getCheckboxGroupInfo(cb);
       let effectiveLabel =
         isMultiGroup &&
@@ -5931,8 +6645,22 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       const resolvedMap = new Map((aiResp.resolved || []).map((r) => [r.fieldId, r]));
 
       for (const item of itemsToResolve) {
-        const decision = resolvedMap.get(item.fieldId);
+        let decision = resolvedMap.get(item.fieldId);
+        if ((!decision?.known || !decision.value) && isCountryOfResidenceLabel(item.label)) {
+          const homeCountry = inferHomeCountryClient(profile);
+          if (homeCountry) decision = { known: true, value: homeCountry };
+        }
         if (!decision?.known || !decision.value) continue;
+        // Never put the full phone number (or any 7+ digit number) into a "Phone Extension" box.
+        if (
+          /\b(phone\s*)?ext(ension)?\b|--extension\b/i.test(
+            `${item.label || ''} ${item.el?.id || ''} ${item.el?.name || ''}`
+          ) &&
+          !/\b(browser|chrome)\s*extension\b/i.test(item.label || '') &&
+          String(decision.value).replace(/\D/g, '').length >= 7
+        ) {
+          continue;
+        }
         if (
           isPastStartDateField(item.label) &&
           valueLooksLikeTodayMonthYear(decision.value, profile?.resumeText || '')
@@ -5983,7 +6711,19 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
           }
         } else if (item.el) {
           const isTypeahead = shouldCheckTypeahead(item.el, item.label);
-          if (await setTrustedInputValue(item.el, decision.value, item.label, isTypeahead)) {
+          const isSpin =
+            item.el.getAttribute?.('role') === 'spinbutton' &&
+            /dateSection/i.test(`${item.el.id || ''} ${item.el.getAttribute?.('data-automation-id') || ''}`);
+          let targetSpinVal = decision.value;
+          if (isSpin && /Year/i.test(item.el.id || '')) {
+            const ym = String(decision.value).match(/\b(19|20)\d{2}\b/);
+            if (ym) targetSpinVal = ym[0];
+          } else if (isSpin && /Month/i.test(item.el.id || '')) {
+            const rawM = String(decision.value).trim().toLowerCase();
+            if (MONTH_NAME_MAP[rawM]) targetSpinVal = MONTH_NAME_MAP[rawM];
+            else if (/^\d{1,2}$/.test(rawM)) targetSpinVal = rawM.padStart(2, '0');
+          }
+          if (await setTrustedInputValue(item.el, targetSpinVal, item.label, isTypeahead, isSpin)) {
             if (isTypeahead) {
               await tryClickTypeaheadSuggestion(item.el, decision.value, item.label);
             }
@@ -6266,6 +7006,27 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
     const activeBotItem = lastBotMsg.closest('.botItem, li, [class*="botItem" i]');
     if (activeBotItem && activeBotItem.contains(el)) return true;
     return Boolean(lastBotMsg.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  async function expandNaukriLoadMoreChips(drawer) {
+    if (!drawer) return 0;
+    let clicks = 0;
+    for (let i = 0; i < 12; i += 1) {
+      const more = queryAllDeep(
+        drawer,
+        '.chipsContainer ._link, .chatbot_Chips ._link, [class*="chip" i] ~ ._link, ._link, [class*="loadMore" i]:not(.chatbot_loadMore), [class*="load-more" i]'
+      ).find(
+        (el) =>
+          isElementVisible(el) &&
+          /^(load|show|view)\s+more\b/i.test((el.innerText || el.textContent || '').trim())
+      );
+      if (!more) break;
+      dispatchHumanClick(more);
+      clicks += 1;
+      await sleep(260);
+    }
+    if (clicks > 0) recordFlightEvent('naukri_chatbot', 'load_more_chips', { clicks });
+    return clicks;
   }
 
   function collectActiveNaukriRadioOptions(drawer, lastBotMsg) {
@@ -6856,6 +7617,8 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
       // ----------------------------------------------------------------------
       // Priority 1: Active Radio Buttons & Single-Select Experience/Option Chips
       // ----------------------------------------------------------------------
+      // Naukri chip lists (e.g. "which state in India?") show 8 chips + a "Load more" link — expand fully first.
+      await expandNaukriLoadMoreChips(drawer);
       const radioEntries = collectActiveNaukriRadioOptions(drawer, lastBotMsg);
       if (radioEntries.length > 0) {
         const options = radioEntries.map((e) => e.text);
@@ -6868,6 +7631,14 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
         if (!pickedEntry && isConsentOrAgreementQuestion(rawQuestion)) {
           const affirm = pickAffirmativeOption(options) || 'Yes';
           pickedEntry = findMatchingNaukriRadioOption(radioEntries, affirm, rawQuestion, profile);
+        }
+        if (!pickedEntry && /\b(which|your|current|select)\b[^?]{0,30}\bstate\b|\bstate\s+in\s+india\b/i.test(rawQuestion)) {
+          const inferredState = inferIndianStateFromCity(extractCurrentLocationFromResumeClient(profile));
+          if (inferredState) {
+            pickedEntry =
+              radioEntries.find((e) => e.text.toLowerCase() === inferredState.toLowerCase()) ||
+              findMatchingNaukriRadioOption(radioEntries, inferredState, rawQuestion, profile);
+          }
         }
 
         let aiOk = true;
@@ -7916,12 +8687,23 @@ if (!window.__ROLEPILOT_CONTENT_V2310__) {
 
   async function waitForStepContentSettle(maxWaitMs = 3600) {
     const start = Date.now();
-    while (Date.now() - start < maxWaitMs) {
+    let sawHeavyTransitionLoader = false;
+    while (Date.now() - start < (sawHeavyTransitionLoader ? Math.max(maxWaitMs, 12000) : maxWaitMs)) {
+      const heavyLoader = queryOneDeep(
+        document,
+        '[data-automation-id="applyFlowLoadingPage"], [data-testid="loading-indicator"], .ia-BasePage-component [role="progressbar"]'
+      );
+      if (heavyLoader && isElementVisible(heavyLoader)) {
+        sawHeavyTransitionLoader = true;
+        await sleep(380);
+        continue;
+      }
       const busy = queryOneDeep(
         document,
-        '[aria-busy="true"], .artdeco-loader, [class*="ia-Loading" i], [class*="skeleton" i], [data-testid*="loading" i]'
+        '[aria-busy="true"], .artdeco-loader, [class*="ia-Loading" i], [class*="skeleton" i], [data-testid*="loading" i], [data-automation-id*="loadingSpinner" i]'
       );
       if (!busy || !isElementVisible(busy)) {
+        if (sawHeavyTransitionLoader) await sleep(420);
         return;
       }
       await sleep(350);
