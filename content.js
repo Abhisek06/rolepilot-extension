@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.12
-if (!window.__ROLEPILOT_CONTENT_V2312__) {
-  const CONTENT_SCRIPT_VER = '2.3.12';
-  window.__ROLEPILOT_CONTENT_V2312__ = true;
+// Companion Content Script v2.3.13
+if (!window.__ROLEPILOT_CONTENT_V2313__) {
+  const CONTENT_SCRIPT_VER = '2.3.13';
+  window.__ROLEPILOT_CONTENT_V2313__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -10675,7 +10675,11 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
         /\b((Senior|Sr\.?|Staff|Lead|Principal|Junior|Associate)\s+)?(Software|Backend|Back[\s-]?end|Frontend|Front[\s-]?end|Full[\s-]*Stack|Platform|ML|AI|Machine\s+Learning|Data|DevOps|Cloud|Java|Python|Node(\.js)?|Golang|Go|React|SRE|Site\s+Reliability|Infrastructure|Android|iOS|Mobile|QA|SDET|Product)\s*(Engineer|Developer|Architect|Scientist|SDE(\s*[-\s]?(I{1,3}|[123]))?)\b/i;
       for (const post of postCards) {
         if (collected.length >= maxCollectJobs) break;
-        const rawText = (post.innerText || '').replace(/\s+/g, ' ').trim();
+        const visibleText = (post.innerText || '').replace(/\s+/g, ' ').trim();
+        // Truncated posts often keep the full text in the DOM (CSS line-clamp / hidden span), so fall back to
+        // textContent when it carries noticeably more than what is rendered.
+        const domText = (post.textContent || '').replace(/\s+/g, ' ').trim();
+        const rawText = domText.length > visibleText.length + 40 ? `${visibleText} ${domText}`.slice(0, 6000) : visibleText;
         if (rawText.length < 40) continue;
         const text = deobfuscateEmails(rawText);
         const mailtoEmails = Array.from(post.querySelectorAll('a[href^="mailto:"]'))
@@ -10687,8 +10691,25 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
         const recruiterEmail = foundEmails[0] || '';
         if (!recruiterEmail && !hiringIntentRe.test(text)) continue;
         const jobViewLink = post.querySelector('a[href*="/jobs/view/"]');
-        // Only actionable posts: a recruiter email (email outreach) or a linked LinkedIn job (form apply)
-        if (!recruiterEmail && !jobViewLink) continue;
+        // External application links shared in the post (lnkd.in short links, company careers / ATS pages, forms)
+        const extApplyLink = Array.from(post.querySelectorAll('a[href^="http"]')).find((a) => {
+          const href = a.href || '';
+          let h = '';
+          try {
+            h = new URL(href).hostname.toLowerCase();
+          } catch {
+            return false;
+          }
+          if (/(^|\.)licdn\.com$/.test(h) || (/(^|\.)linkedin\.com$/.test(h) && !/\/jobs\/view\//.test(href))) return false;
+          const anchorText = (a.innerText || a.textContent || '').toLowerCase();
+          return (
+            h === 'lnkd.in' ||
+            /(greenhouse\.io|lever\.co|myworkdayjobs|workday|ashbyhq|smartrecruiters|icims|taleo|oraclecloud|successfactors|bamboohr|freshteam|zohorecruit|keka|darwinbox|naukri|instahyre|wellfound|forms\.gle|docs\.google\.com\/forms)/.test(href) ||
+            /\b(careers?|jobs?|apply|hiring|opening)\b/.test(h + ' ' + new URL(href).pathname.toLowerCase() + ' ' + anchorText)
+          );
+        });
+        // Only actionable posts: a recruiter email (email outreach), a linked LinkedIn job, or an external apply link
+        if (!recruiterEmail && !jobViewLink && !extApplyLink) continue;
 
         const jobLink = post.querySelector(
           'a[href*="/jobs/view/"], a[href*="/feed/update/"], a[href*="/posts/"], a[href*="activity-"], a[href*="urn:li:activity"]'
@@ -10745,6 +10766,7 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
           .slice(0, 90);
         const postUrl =
           (!recruiterEmail && jobViewLink?.href ? jobViewLink.href : '') ||
+          (!recruiterEmail && extApplyLink?.href ? extApplyLink.href : '') ||
           (jobLink?.href && !/\/jobs\/view\//.test(jobLink.href) ? jobLink.href : '') ||
           (urnId ? `https://www.linkedin.com/feed/update/urn:li:activity:${urnId}/` : '') ||
           jobLink?.href ||
@@ -10761,7 +10783,7 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
             jobUrl: postUrl,
             recruiterEmail,
             sourcePortal: 'LinkedIn Post',
-            description: `${authorName ? `Posted by ${authorName}${actorDesc ? ` (${actorDesc.slice(0, 120)})` : ''}. ` : ''}${text}`.slice(0, 1400),
+            description: `${authorName ? `Posted by ${authorName}${actorDesc ? ` (${actorDesc.slice(0, 120)})` : ''}. ` : ''}${text}`.slice(0, 2600),
           },
           post,
           null
@@ -10972,21 +10994,42 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
   // Bounded human-paced deep scroll: scrolls the page AND any inner scrollable job-list pane (LinkedIn Jobs left rail),
   // expands "…more" on hiring posts, clicks "Show more results"/"Load more" buttons, and merges cards across steps
   // (LinkedIn virtualizes long lists). Stops early once 2 consecutive steps add no new cards.
-  function expandTruncatedPostTexts(limit = 25) {
+  // LinkedIn truncates long posts behind a "…more" / "…see more" toggle. Old DOMs use stable classes; the 2025+
+  // DOM uses obfuscated classes, so also match the toggle by its visible text / aria-label inside each post card.
+  const POST_MORE_TEXT_RE = /^(\u2026|\.{2,3})?\s*(see\s+)?more$/i;
+  function isPostMoreToggle(el) {
+    if (!el || el.dataset?.rpExpanded === '1') return false;
+    if (el.getAttribute('aria-expanded') === 'true') return false;
+    const label = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t.length > 14 && !/see more|more text/i.test(label)) return false;
+    if (/\bless\b/i.test(t) && !/more/i.test(t)) return false;
+    return POST_MORE_TEXT_RE.test(t) || /(see more|more text|show more text|expand)/i.test(label);
+  }
+
+  function expandTruncatedPostTexts(limit = 40) {
     let clicked = 0;
-    const toggles = Array.from(
+    const found = new Set(
       document.querySelectorAll(
-        'button.feed-shared-inline-show-more-text__see-more-less-toggle, button.see-more, .feed-shared-inline-show-more-text button, button[aria-label*="see more" i], button[aria-label*="more text" i]'
+        'button.feed-shared-inline-show-more-text__see-more-less-toggle, button.see-more, .feed-shared-inline-show-more-text button, [data-testid*="expandable-text-button" i], button[aria-label*="see more" i], button[aria-label*="more text" i]'
       )
     );
-    for (const btn of toggles) {
+    const cards = Array.from(
+      document.querySelectorAll(
+        'div[data-urn*="urn:li:activity:"], div[data-id*="urn:li:activity:"], div[data-chameleon-result-urn*="activity"], .feed-shared-update-v2, [data-view-name="feed-full-update"], [data-view-name="search-entity-result-content-post"], .reusable-search__result-container, div[role="article"], div[role="listitem"]'
+      )
+    ).slice(0, 160);
+    for (const card of cards) {
+      for (const el of card.querySelectorAll('button, [role="button"], span[tabindex], a[href="#"]')) {
+        if (isPostMoreToggle(el)) found.add(el);
+      }
+    }
+    for (const btn of found) {
       if (clicked >= limit) break;
-      if (!isElementVisible(btn)) continue;
-      const t = (btn.innerText || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      if (/less/.test(t) && !/more/.test(t)) continue;
-      if (btn.getAttribute('aria-expanded') === 'true') continue;
+      if (!isPostMoreToggle(btn) || !isElementVisible(btn)) continue;
       try {
-        btn.click();
+        btn.dataset.rpExpanded = '1';
+        dispatchHumanClick(btn);
         clicked += 1;
       } catch {
         // ignore
@@ -11130,7 +11173,8 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
       return added;
     };
 
-    expandTruncatedPostTexts(25);
+    let expandedPosts = expandTruncatedPostTexts(40);
+    if (expandedPosts) await sleep(450);
     await sleep(350);
     lastResult = scrapeJobListFromPage(scrapeOpts);
     mergeJobs(lastResult);
@@ -11178,8 +11222,9 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
         await sleep(1500 + Math.floor(Math.random() * 900));
       }
 
-      expandTruncatedPostTexts(25);
-      await sleep(300);
+      const expandedNow = expandTruncatedPostTexts(40);
+      expandedPosts += expandedNow;
+      await sleep(expandedNow ? 650 : 300);
       const res = scrapeJobListFromPage(scrapeOpts);
       if (res?.jobs?.length) lastResult = res;
       const added = mergeJobs(res);
@@ -11205,6 +11250,7 @@ if (!window.__ROLEPILOT_CONTENT_V2312__) {
       captchaBlocked: jobs.length === 0 && Boolean(lastResult?.captchaBlocked),
       portalErrorPage: jobs.length === 0 && Boolean(lastResult?.portalErrorPage),
       scrollSteps: stepsRun,
+      expandedPosts,
     };
   }
 
