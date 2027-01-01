@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.5
-if (!window.__ROLEPILOT_CONTENT_V235__) {
-  const CONTENT_SCRIPT_VER = '2.3.5';
-  window.__ROLEPILOT_CONTENT_V235__ = true;
+// Companion Content Script v2.3.6
+if (!window.__ROLEPILOT_CONTENT_V236__) {
+  const CONTENT_SCRIPT_VER = '2.3.6';
+  window.__ROLEPILOT_CONTENT_V236__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -850,6 +850,8 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
       name: (el.getAttribute?.('name') || '').slice(0, 64),
       className: cls,
       role: (el.getAttribute?.('role') || '').slice(0, 32),
+      autocomplete: (el.getAttribute?.('autocomplete') || '').slice(0, 28),
+      placeholder: redactSensitiveText(el.getAttribute?.('placeholder') || '').slice(0, 64),
       ariaLabel: redactSensitiveText(el.getAttribute?.('aria-label') || '').slice(0, 80),
       dataAutoId: (
         el.getAttribute?.('data-automation-id') ||
@@ -857,6 +859,7 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
         el.getAttribute?.('data-test-modal-id') ||
         ''
       ).slice(0, 64),
+      ancestorPath: getElementAncestorPath(el, 4),
       disabled: Boolean(isButtonDisabled(el) || el.disabled),
       readOnly: Boolean(el.readOnly),
       inShadowDom: Boolean(rootNode && rootNode !== document && rootNode.host),
@@ -864,7 +867,263 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
     };
   }
 
-  function captureSanitizedDomSnapshot() {
+  function getElementAncestorPath(el, maxDepth = 4) {
+    if (!el) return '';
+    const chain = [];
+    let cur = el.parentElement;
+    let d = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && d < maxDepth) {
+      let seg = cur.tagName.toLowerCase();
+      if (cur.tagName === 'DIALOG' && cur.open) seg += '[open]';
+      const role = cur.getAttribute?.('role');
+      if (role) seg += `[role="${role.slice(0, 20)}"]`;
+      if (cur.id) {
+        seg += `#${cur.id.slice(0, 28)}`;
+      } else if (typeof cur.className === 'string' && cur.className.trim()) {
+        const firstTwo = cur.className.trim().split(/\s+/).slice(0, 2).join('.');
+        if (firstTwo) seg += `.${firstTwo.slice(0, 44)}`;
+      }
+      chain.unshift(seg);
+      cur = cur.parentElement;
+      d += 1;
+    }
+    return chain.join(' > ').slice(0, 180);
+  }
+
+  function escapeHtmlAttr(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function escapeHtmlText(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function serializeSanitizedHtmlSkeleton(activeRoot = document, maxChars = 28000) {
+    try {
+      const SKIP_TAGS = new Set([
+        'SCRIPT',
+        'STYLE',
+        'NOSCRIPT',
+        'LINK',
+        'META',
+        'HEAD',
+        'PATH',
+        'DEFS',
+        'CLIPPATH',
+        'LINEARGRADIENT',
+        'RADIALGRADIENT',
+        'POLYGON',
+        'POLYLINE',
+        'CIRCLE',
+        'RECT',
+        'G',
+        'VIDEO',
+        'AUDIO',
+        'CANVAS',
+      ]);
+      const VOID_TAGS = new Set(['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'WBR']);
+      const KEEP_ATTRS = [
+        'id',
+        'name',
+        'type',
+        'role',
+        'class',
+        'for',
+        'autocomplete',
+        'maxlength',
+        'placeholder',
+        'aria-label',
+        'aria-labelledby',
+        'aria-required',
+        'aria-expanded',
+        'aria-controls',
+        'aria-owns',
+        'aria-checked',
+        'aria-selected',
+        'aria-disabled',
+        'aria-modal',
+        'aria-haspopup',
+        'aria-live',
+        'data-testid',
+        'data-test-id',
+        'data-test-modal-id',
+        'data-automation-id',
+        'data-qa',
+        'data-ui',
+        'data-easy-apply-next-button',
+        'data-live-test-easy-apply-next-button',
+        'data-live-test-easy-apply-review-button',
+        'data-live-test-easy-apply-submit-button',
+      ];
+      const BOOL_ATTRS = ['open', 'required', 'disabled', 'readonly', 'checked', 'selected', 'multiple'];
+
+      const chunks = [];
+      let totalLen = 0;
+      const pushChunk = (s) => {
+        if (totalLen >= maxChars) return false;
+        const remain = maxChars - totalLen;
+        const slice = s.length <= remain ? s : s.slice(0, remain);
+        chunks.push(slice);
+        totalLen += slice.length;
+        return totalLen < maxChars;
+      };
+
+      const serializeNode = (node, depth) => {
+        if (!node || totalLen >= maxChars || depth > 26) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+          const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+          if (!raw) return;
+          const parentTag = node.parentElement?.tagName || '';
+          const limit = /^(LABEL|BUTTON|OPTION|LEGEND|H1|H2|H3|H4)$/.test(parentTag) ? 220 : 120;
+          const clean = redactSensitiveText(raw).slice(0, limit);
+          pushChunk(escapeHtmlText(clean));
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+        const el = node;
+        if (el.id === 'rolepilot-shadow-ui-host') return;
+        const tagUpper = el.tagName.toUpperCase();
+        if (SKIP_TAGS.has(tagUpper)) return;
+        if (tagUpper === 'SVG') {
+          pushChunk('<svg aria-hidden="true"></svg>');
+          return;
+        }
+
+        if (
+          tagUpper !== 'OPTION' &&
+          !(tagUpper === 'INPUT' && (el.type || '').toLowerCase() === 'file')
+        ) {
+          try {
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') return;
+          } catch {
+            // ignore
+          }
+        }
+
+        const tagLower = tagUpper.toLowerCase();
+        let openTag = `<${tagLower}`;
+
+        for (const attr of KEEP_ATTRS) {
+          const v = el.getAttribute(attr);
+          if (v !== null && v !== '') {
+            const maxAttrLen = attr === 'class' ? 120 : 90;
+            const safeVal =
+              attr === 'aria-label' || attr === 'placeholder'
+                ? redactSensitiveText(v).slice(0, maxAttrLen)
+                : String(v).replace(/\s+/g, ' ').trim().slice(0, maxAttrLen);
+            openTag += ` ${attr}="${escapeHtmlAttr(safeVal)}"`;
+          }
+        }
+
+        for (const bAttr of BOOL_ATTRS) {
+          const propVal =
+            bAttr === 'readonly'
+              ? el.readOnly
+              : bAttr === 'open'
+                ? Boolean(el.open || el.hasAttribute('open'))
+                : Boolean(el[bAttr] || el.hasAttribute(bAttr));
+          if (propVal) {
+            openTag += ` ${bAttr}`;
+          }
+        }
+
+        if (tagUpper === 'OPTION') {
+          const optVal = redactSensitiveText(el.getAttribute('value') || '').slice(0, 80);
+          if (optVal) openTag += ` value="${escapeHtmlAttr(optVal)}"`;
+        } else if (tagUpper === 'INPUT') {
+          const inpType = (el.getAttribute('type') || 'text').toLowerCase();
+          if (inpType === 'submit' || inpType === 'button') {
+            const btnVal = redactSensitiveText(el.value || '').slice(0, 80);
+            if (btnVal) openTag += ` value="${escapeHtmlAttr(btnVal)}"`;
+          } else if (inpType !== 'hidden' && String(el.value || '').trim().length > 0) {
+            openTag += ` data-rp-has-val="${String(el.value).trim().length}"`;
+          }
+        } else if (tagUpper === 'A' && el.hasAttribute('href')) {
+          const rawHref = el.getAttribute('href') || '';
+          if (!rawHref.startsWith('javascript:') && !rawHref.startsWith('data:')) {
+            openTag += ` href="${escapeHtmlAttr(rawHref.split('?')[0].slice(0, 120))}"`;
+          }
+        }
+
+        openTag += '>';
+        if (!pushChunk(openTag)) return;
+        if (VOID_TAGS.has(tagUpper)) return;
+
+        if (tagUpper === 'TEXTAREA') {
+          const len = String(el.value || '').trim().length;
+          if (len > 0) pushChunk(`[REDACTED_TEXT len=${len}]`);
+          pushChunk(`</${tagLower}>`);
+          return;
+        }
+
+        if (el.shadowRoot) {
+          pushChunk('<template data-rp-shadow-root="open">');
+          const sKids = el.shadowRoot.childNodes || [];
+          for (let i = 0; i < sKids.length && totalLen < maxChars; i += 1) {
+            serializeNode(sKids[i], depth + 1);
+          }
+          pushChunk('</template>');
+        }
+
+        const kids = el.childNodes || [];
+        const maxKids = tagUpper === 'SELECT' ? 35 : 80;
+        for (let i = 0; i < kids.length && i < maxKids && totalLen < maxChars; i += 1) {
+          serializeNode(kids[i], depth + 1);
+        }
+
+        pushChunk(`</${tagLower}>`);
+      };
+
+      const rootsToCapture = [];
+      const seenRoots = new Set();
+      const addCaptureRoot = (r) => {
+        if (!r || r === document || seenRoots.has(r)) return;
+        seenRoots.add(r);
+        rootsToCapture.push(r);
+      };
+
+      if (activeRoot && activeRoot !== document && activeRoot !== document.body) {
+        addCaptureRoot(activeRoot);
+      }
+
+      const extraModals = queryAllDeep(
+        document,
+        'dialog[open], [role="dialog"], [aria-modal="true"], .jobs-easy-apply-modal, .chatbot_DrawerContentWrapper, #interop-outlet'
+      ).filter((m) => m.id === 'interop-outlet' || isElementVisible(m));
+      for (const m of extraModals.slice(0, 3)) {
+        if (!rootsToCapture.some((r) => r.contains?.(m) || m.contains?.(r))) {
+          addCaptureRoot(m);
+        }
+      }
+
+      if (rootsToCapture.length === 0) {
+        const mainOrForm =
+          document.querySelector('form, main, [role="main"], #main, #content') || document.body;
+        addCaptureRoot(mainOrForm);
+      }
+
+      for (const r of rootsToCapture) {
+        if (totalLen >= maxChars) break;
+        serializeNode(r, 0);
+      }
+
+      return chunks.join('');
+    } catch {
+      return '';
+    }
+  }
+
+  function captureSanitizedDomSnapshot(options = {}) {
+    const { includeHtmlSkeleton = true } = options;
     const activeRoot = typeof getActiveFormRoot === 'function' ? getActiveFormRoot() : document;
 
     const allIframes = queryAllDeep(document, 'iframe')
@@ -929,13 +1188,17 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
           ? isControlOrLabelVisible(c)
           : isElementVisible(c)
       )
-      .slice(0, 36)
+      .slice(0, 42)
       .map((c) => {
-        const rawVal = c.isContentEditable
-          ? c.textContent || ''
-          : c.tagName === 'SELECT'
-            ? c.options?.[c.selectedIndex]?.text || c.value || ''
-            : c.value || '';
+        const rawVal =
+          c.getAttribute?.('role') === 'combobox' &&
+          typeof readComboboxCurrentDisplayValue === 'function'
+            ? readComboboxCurrentDisplayValue(c)
+            : c.isContentEditable
+              ? c.textContent || ''
+              : c.tagName === 'SELECT'
+                ? c.options?.[c.selectedIndex]?.text || c.value || ''
+                : c.value || '';
         const optsSample =
           c.tagName === 'SELECT'
             ? Array.from(c.options || [])
@@ -1007,12 +1270,20 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
             .map((e) => redactSensitiveText(e).slice(0, 160))
         : [];
 
+    const htmlSkeleton = includeHtmlSkeleton
+      ? serializeSanitizedHtmlSkeleton(activeRoot, 28000)
+      : '';
+
     return {
       url: window.location.href.split('#')[0].slice(0, 320),
       host: window.location.hostname.toLowerCase(),
       pageTitle: redactSensitiveText(document.title || '').slice(0, 140),
       isTopFrame: window === window.top,
       atsAdapter: getActiveAdapter()?.id || 'generic',
+      activeRootTag:
+        activeRoot && activeRoot !== document && activeRoot.tagName
+          ? `${activeRoot.tagName.toLowerCase()}${activeRoot.id ? `#${activeRoot.id.slice(0, 32)}` : ''}`
+          : 'document',
       viewport: { w: window.innerWidth, h: window.innerHeight },
       hasOpenModal:
         typeof hasOpenApplicationModal === 'function' ? hasOpenApplicationModal() : false,
@@ -1035,6 +1306,7 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
         0,
         950
       ),
+      ...(htmlSkeleton ? { htmlSkeleton } : {}),
     };
   }
 
@@ -1077,9 +1349,11 @@ if (!window.__ROLEPILOT_CONTENT_V235__) {
   }
 
   function finalizeFlightRecorderReport(res, fallbackApp = null) {
-    const snap = captureSanitizedDomSnapshot();
-    const app = fallbackApp || activeFlightRecorder?.application || null;
     const status = String(res?.status || 'needs_human_click');
+    const snap = captureSanitizedDomSnapshot({
+      includeHtmlSkeleton: status !== 'applied_form',
+    });
+    const app = fallbackApp || activeFlightRecorder?.application || null;
     const notes = String(res?.notes || '');
     return {
       reportId:
