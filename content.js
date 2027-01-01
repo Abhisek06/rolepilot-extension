@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.7
-if (!window.__ROLEPILOT_CONTENT_V237__) {
-  const CONTENT_SCRIPT_VER = '2.3.7';
-  window.__ROLEPILOT_CONTENT_V237__ = true;
+// Companion Content Script v2.3.8
+if (!window.__ROLEPILOT_CONTENT_V238__) {
+  const CONTENT_SCRIPT_VER = '2.3.8';
+  window.__ROLEPILOT_CONTENT_V238__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -3291,18 +3291,139 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
     return false;
   }
 
+  function countDistinctQuestionControls(box) {
+    if (!box || typeof box.querySelectorAll !== 'function') return 0;
+    let count = 0;
+    const radioGroups = new Set();
+    const nodes = box.querySelectorAll(
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), select, textarea, [role="combobox"], [role="radiogroup"], button[aria-haspopup="listbox"], [role="button"][aria-haspopup="listbox"], .select2-container'
+    );
+    for (const n of nodes) {
+      if (n.tagName === 'INPUT' && (n.type || '').toLowerCase() === 'radio') {
+        radioGroups.add(n.name || n.closest?.('[role="radiogroup"]') || '__unnamed_radio__');
+        continue;
+      }
+      if (n.getAttribute?.('role') === 'radiogroup') {
+        radioGroups.add(n);
+        continue;
+      }
+      if (
+        n.tagName === 'INPUT' &&
+        n.closest?.('[role="combobox"], button[aria-haspopup="listbox"], .select2-container')
+      ) {
+        continue;
+      }
+      if (
+        n.tagName === 'SELECT' &&
+        n.nextElementSibling?.classList?.contains('select2-container')
+      ) {
+        continue;
+      }
+      if (n.tagName === 'BUTTON' && n.closest?.('[role="combobox"]')) {
+        continue;
+      }
+      count += 1;
+    }
+    return count + radioGroups.size;
+  }
+
+  function extractNodeTextExcludingControl(rootNode, controlEl) {
+    if (!rootNode) return '';
+    if (!controlEl || rootNode === controlEl || !rootNode.contains?.(controlEl)) {
+      return (rootNode.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+    const collect = (node) => {
+      if (!node || node === controlEl) return '';
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      const tag = node.tagName;
+      if (
+        tag === 'SELECT' ||
+        tag === 'DATALIST' ||
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'NOSCRIPT' ||
+        tag === 'SVG'
+      ) {
+        return '';
+      }
+      const role = (node.getAttribute?.('role') || '').toLowerCase();
+      if (role === 'listbox' || role === 'option' || role === 'menu' || role === 'alert') {
+        return '';
+      }
+      let acc = '';
+      for (const child of node.childNodes) {
+        const part = collect(child);
+        if (part) acc += (acc ? ' ' : '') + part;
+      }
+      return acc;
+    };
+    return collect(rootNode).replace(/\s+/g, ' ').trim();
+  }
+
+  function extractSingleControlWrapperPrompt(anc, controlEl) {
+    if (!anc || !controlEl) return '';
+    const collect = (node) => {
+      if (!node || node === controlEl || controlEl.contains?.(node)) return '';
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      const tag = node.tagName;
+      if (
+        tag === 'BUTTON' ||
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'UL' ||
+        tag === 'OL' ||
+        tag === 'DATALIST' ||
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'NOSCRIPT' ||
+        tag === 'SVG'
+      ) {
+        return '';
+      }
+      const role = (node.getAttribute?.('role') || '').toLowerCase();
+      if (
+        role === 'listbox' ||
+        role === 'option' ||
+        role === 'menu' ||
+        role === 'menuitem' ||
+        role === 'alert' ||
+        role === 'tooltip' ||
+        role === 'progressbar'
+      ) {
+        return '';
+      }
+      if (!isElementVisible(node)) return '';
+      let acc = '';
+      for (const child of node.childNodes) {
+        const part = collect(child);
+        if (part) acc += (acc ? ' ' : '') + part;
+      }
+      return acc;
+    };
+    const cleaned = collect(anc).replace(/\s+/g, ' ').trim();
+    return cleaned.length >= 3 && cleaned.length <= 240 ? cleaned : '';
+  }
+
   function getCleanFieldLabel(el) {
     if (!el) return '';
     const localRoot = queryRootForElement(el);
     const candidates = [];
     const isPlaceholderNoise = (txt) =>
-      /^(select|choose|--|please\s+select|type\s+to\s+search|search\.\.\.)$/i.test(txt);
+      /^(select|choose|--|please\s+select|select\s+one|select\s+an\s+option|type\s+to\s+search|search\.\.\.)$/i.test(
+        txt
+      );
 
     if (el.id) {
       try {
         const sel = `label[for="${CSS.escape(el.id)}"]`;
         const lbl = localRoot.querySelector(sel) || queryOneDeep(document, sel);
-        if (lbl?.textContent) candidates.push(lbl.textContent);
+        if (lbl) {
+          const t = extractNodeTextExcludingControl(lbl, el);
+          if (t) candidates.push(t);
+        }
       } catch {
         // ignore
       }
@@ -3315,44 +3436,67 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
           const n =
             (typeof localRoot.getElementById === 'function' ? localRoot.getElementById(id) : null) ||
             document.getElementById(id);
-          return n?.textContent || '';
+          return n ? extractNodeTextExcludingControl(n, el) : '';
         })
+        .filter(Boolean)
         .join(' ');
       if (refText.trim()) candidates.push(refText);
     }
     const ariaLbl = el.getAttribute?.('aria-label');
     if (ariaLbl && !isPlaceholderNoise(ariaLbl.trim())) candidates.push(ariaLbl);
     const parentLabel = el.closest?.('label');
-    if (parentLabel?.textContent && el.type !== 'radio') candidates.push(parentLabel.textContent);
+    if (parentLabel && el.type !== 'radio') {
+      const t = extractNodeTextExcludingControl(parentLabel, el);
+      if (t) candidates.push(t);
+    }
 
     const container = el.closest?.(
       '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [data-qa], [data-automation-id*="formField"], .fb-dash-form-element, [class*="field" i], [class*="question" i], [class*="form-item" i]'
     );
     if (container) {
-      const heading = container.querySelector(
-        'legend, label:not([for]), .label, .application-label, [class*="label" i], [class*="question-title" i], [class*="prompt" i], p'
-      );
-      if (heading?.textContent) candidates.push(heading.textContent);
-      if (el.type !== 'radio') {
-        const firstLabel = container.querySelector('label');
-        if (firstLabel?.textContent) candidates.push(firstLabel.textContent);
+      const maxAllowedCtrls = el.type === 'tel' ? 2 : 1;
+      const containerCtrls = countDistinctQuestionControls(container);
+      if (containerCtrls <= maxAllowedCtrls) {
+        const heading = container.querySelector(
+          'legend, label:not([for]), .label, .application-label, [class*="label" i], [class*="question-title" i], [class*="prompt" i], p'
+        );
+        if (heading && heading !== el && !el.contains?.(heading)) {
+          const ht = extractNodeTextExcludingControl(heading, el);
+          if (ht) candidates.push(ht);
+        }
+        if (el.type !== 'radio') {
+          const firstLabel = container.querySelector('label');
+          if (firstLabel) {
+            const lt = extractNodeTextExcludingControl(firstLabel, el);
+            if (lt) candidates.push(lt);
+          }
+        }
+      } else if (container.tagName === 'FIELDSET' && el.type === 'radio') {
+        const directLegend = Array.from(container.children || []).find((c) => c.tagName === 'LEGEND');
+        if (directLegend?.textContent) candidates.push(directLegend.textContent);
       }
     }
 
-    // CSS-Module / Eightfold Octuple ancestor walk when classes are hashed and don't contain "field"
+    // CSS-Module / Emotion / Stencil / Eightfold Octuple ancestor walk when classes are hashed (e.g. Amazon A-to-Z div.css-*)
     let anc = el.parentElement;
+    const maxAncCtrls = el.type === 'tel' ? 2 : 1;
     for (let depth = 0; depth < 6 && anc && anc !== document.body; depth += 1) {
-      const ctrlCount = anc.querySelectorAll(
-        'input:not([type="hidden"]), select, textarea'
-      ).length;
-      if (ctrlCount > 2) break;
+      const ctrlCount = countDistinctQuestionControls(anc);
+      if (ctrlCount > maxAncCtrls) break;
       const lblNode = anc.querySelector(
-        'legend, label, [class*="label" i], [class*="title" i], [class*="question" i], p'
+        'legend, label, [class*="label" i], [class*="title" i], [class*="question" i], p, h3, h4'
       );
-      if (lblNode?.textContent) {
-        const t = lblNode.textContent.replace(/\s+/g, ' ').trim();
+      if (lblNode && lblNode !== el && !el.contains?.(lblNode)) {
+        const t = extractNodeTextExcludingControl(lblNode, el);
         if (t.length >= 2 && !isPlaceholderNoise(t)) {
           candidates.push(t);
+          break;
+        }
+      }
+      if (ctrlCount === 1) {
+        const ownPrompt = extractSingleControlWrapperPrompt(anc, el);
+        if (ownPrompt && !isPlaceholderNoise(ownPrompt)) {
+          candidates.push(ownPrompt);
           break;
         }
       }
@@ -3387,14 +3531,24 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
   function isFieldRequired(el, container = null) {
     if (!el && !container) return false;
     if (el && (el.required || el.getAttribute('aria-required') === 'true')) return true;
-    if (container && container.getAttribute('aria-required') === 'true') return true;
+    if (
+      container &&
+      countDistinctQuestionControls(container) <= 1 &&
+      container.getAttribute('aria-required') === 'true'
+    ) {
+      return true;
+    }
     const labelText = el ? getCleanFieldLabel(el) : '';
     if (labelText.includes('*')) return true;
-    const box =
+    const rawBox =
       container ||
       el?.closest(
         '.field, .application-field, .form-group, fieldset, [role="radiogroup"], [role="group"], [class*="field" i], [class*="question" i], [class*="form-item" i]'
       );
+    const box =
+      rawBox && countDistinctQuestionControls(rawBox) <= (el?.type === 'tel' ? 2 : 1)
+        ? rawBox
+        : null;
     if (box) {
       if (
         box.getAttribute('aria-required') === 'true' ||
@@ -3410,13 +3564,12 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
       }
     }
 
-    // CSS-Module / Eightfold Octuple ancestor walk (where wrapper classes are hashed and sibling <label> holds the '*')
+    // CSS-Module / Emotion / Eightfold Octuple ancestor walk (single-question boundary only)
     let anc = el?.parentElement;
+    const maxAncCtrls = el?.type === 'tel' ? 2 : 1;
     for (let depth = 0; depth < 6 && anc && anc !== document.body; depth += 1) {
-      const ctrlCount = anc.querySelectorAll(
-        'input:not([type="hidden"]), select, textarea'
-      ).length;
-      if (ctrlCount > 2) break;
+      const ctrlCount = countDistinctQuestionControls(anc);
+      if (ctrlCount > maxAncCtrls) break;
       if (
         anc.getAttribute('aria-required') === 'true' ||
         anc.querySelector(
@@ -3425,13 +3578,8 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
       ) {
         return true;
       }
-      const ancLbl = anc.querySelector(
-        'legend, label, [class*="label" i], [class*="title" i], [class*="question" i], p'
-      );
-      if (
-        ancLbl?.textContent?.includes('*') ||
-        /\brequired\b/i.test(ancLbl?.textContent || '')
-      ) {
+      const ancText = ctrlCount === 1 ? extractSingleControlWrapperPrompt(anc, el) : '';
+      if (ancText.includes('*') || /\brequired\b/i.test(ancText)) {
         return true;
       }
       anc = anc.parentElement;
@@ -5066,11 +5214,18 @@ if (!window.__ROLEPILOT_CONTENT_V237__) {
 
       fieldSeq += 1;
       const fieldId = `listbox_${fieldSeq}`;
-      const wrapperBox = lbEl.closest?.(
+      const rawWrapperBox = lbEl.closest?.(
         '.field, .application-field, .form-group, [data-automation-id*="formField" i], [class*="field" i], [class*="question" i]'
       );
+      const wrapperBox =
+        rawWrapperBox && countDistinctQuestionControls(rawWrapperBox) <= 1
+          ? rawWrapperBox
+          : null;
       const currentVal = getListboxButtonCurrentValue(lbEl);
-      let label = getCleanFieldLabel(lbEl) || getCleanFieldLabel(wrapperBox) || fieldId;
+      let label =
+        getCleanFieldLabel(lbEl) ||
+        (wrapperBox ? getCleanFieldLabel(wrapperBox) : '') ||
+        fieldId;
       // When a <label> wraps the <button> (e.g. Amazon A-to-Z Stencil: "Question* Select an option"), strip the button's trailing currentVal!
       if (currentVal && label.length > currentVal.length + 4 && label.endsWith(currentVal)) {
         label = label.slice(0, label.length - currentVal.length).trim();

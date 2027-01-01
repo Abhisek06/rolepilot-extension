@@ -360,7 +360,8 @@
       label: 'Amazon Jobs & A-to-Z Career Portal',
       match: (host) =>
         host.includes('amazon.jobs') ||
-        host.includes('atoz.amazon.work') ||
+        host.includes('atoz.amazon') ||
+        host.includes('atoz-login.amazon') ||
         host.includes('hiring.amazon.'),
       isModalScoped: false,
       minInputsForForm: 1,
