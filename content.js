@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.8
-if (!window.__ROLEPILOT_CONTENT_V238__) {
-  const CONTENT_SCRIPT_VER = '2.3.8';
-  window.__ROLEPILOT_CONTENT_V238__ = true;
+// Companion Content Script v2.3.9
+if (!window.__ROLEPILOT_CONTENT_V239__) {
+  const CONTENT_SCRIPT_VER = '2.3.9';
+  window.__ROLEPILOT_CONTENT_V239__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -567,7 +567,7 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
     const rawBodyText = (document.body?.innerText || '').slice(0, 8000);
     const bodyText = rawBodyText.toLowerCase();
     const pageHasExplicitOtpPrompt =
-      /\b(enter\s+the\s+\d+[\s-]*(character|digit)\s+(security|verification)\s+code|verification\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+your\s+(email|phone|mobile|inbox)|security\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+your\s+email|enter\s+(the\s+)?(otp|one[\s-]?time\s+(code|password|pin))\s+(sent\s+to|to\s+continue|below)|we('ve|\s+have)\s+sent\s+a\s+(verification|security|one[\s-]?time)\s+code\s+to)\b/i.test(
+      /\b(enter\s+the\s+\d+[\s-]*(character|digit)\s+(security|verification)\s+code|verification\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+(your|this|the)\s+(email|phone|mobile|inbox|address)|security\s+code\s+(was\s+|has\s+been\s+)?sent\s+to\s+(your|this|the)\s+(email|address)|when\s+you\s+get\s+the\s+code,\s+type\s+the\s+code\s+into\s+the\s+field|enter\s+(the\s+)?(otp|one[\s-]?time\s+(code|password|pin))\s+(sent\s+to|to\s+continue|below)|we('ve|\s+have)\s+sent\s+a\s+(verification|security|one[\s-]?time)\s+code\s+to)\b/i.test(
         rawBodyText
       );
 
@@ -578,6 +578,8 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
       /(^|[^a-z0-9])(otp|one[_-]?time[_-]?(pin|code|password)|verification[_-]?code|security[_-]?code)([^a-z0-9]|$)/i;
     const otpLabelHintRegex =
       /\b(otp|verification\s*code|security\s*code|one[\s-]?time\s*(code|password|pin)|authentication\s*code|2fa\s*code|6[\s-]?digit\s*code|8[\s-]?character\s*code|enter\s*(the\s*)?code\s*sent|passcode)\b/i;
+    const splitDigitOtpRegex =
+      /\b(verification|security|authentication|otp|one[\s-]?time)\s+code\s+digit\s+\d+\b/i;
     const nonOtpProfileFieldRegex =
       /\b(first\s*name|last\s*name|preferred\s*name|legal\s*name|full\s*name|email|e-mail|phone|mobile|telephone|location|city|state|country|zip|postal|pin\s*code|address|linkedin|github|portfolio|website|university|college|school|degree|gpa|company|employer|job\s*title|salary|ctc|compensation|notice|experience|resume|cover\s*letter|military|government|non-compete|subsidiary|sponsorship|authorized)\b/i;
 
@@ -595,11 +597,14 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
       const hintStr = `${getCleanFieldLabel(inp)} ${inp.placeholder || ''} ${inp.getAttribute('aria-label') || ''}`
         .replace(/\s+/g, ' ')
         .trim();
-      if (nonOtpProfileFieldRegex.test(hintStr) && !otpLabelHintRegex.test(hintStr)) {
+      const isSplitDigitOtp =
+        splitDigitOtpRegex.test(hintStr) ||
+        (Boolean(inp.classList?.contains('pin-code-input__input')) && pageHasExplicitOtpPrompt);
+      if (!isSplitDigitOtp && nonOtpProfileFieldRegex.test(hintStr) && !otpLabelHintRegex.test(hintStr)) {
         continue;
       }
 
-      const hasExplicitOtpLabel = otpLabelHintRegex.test(hintStr);
+      const hasExplicitOtpLabel = otpLabelHintRegex.test(hintStr) || isSplitDigitOtp;
       const hasOneTimeAuto = (inp.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code';
       const attrStr = `${inp.name || ''} ${inp.id || ''}`;
       const hasStrictOtpAttr = strictOtpAttrRegex.test(attrStr);
@@ -608,6 +613,7 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
       // Note: React/Octuple/AntD forms routinely set autocomplete="one-time-code" on ordinary inputs to suppress Chrome autofill popups.
       // Never treat autocomplete="one-time-code" or id substrings as an OTP gate unless corroborated by an explicit OTP label or visible OTP prompt on page!
       const isGenuineOtpInput =
+        isSplitDigitOtp ||
         (hasExplicitOtpLabel &&
           (hasOneTimeAuto || hasStrictOtpAttr || pageHasExplicitOtpPrompt || (maxLen >= 4 && maxLen <= 10))) ||
         (pageHasExplicitOtpPrompt && (hasOneTimeAuto || hasStrictOtpAttr));
@@ -3791,8 +3797,10 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
 
     if (!insideExplicitApplyForm) {
       if (
+        el.id === 'text-input-what' ||
+        el.id === 'text-input-where' ||
         el.closest?.(
-          'header, nav, [role="navigation"], [role="search"], [role="banner"], .global-nav, #global-nav, .jobs-search-box, [class*="jobs-search-box" i], [class*="global-search" i], [id*="keywordsearch" i], .search-reusables__filters-bar, [class*="filters-bar" i]'
+          'header, nav, [role="navigation"], [role="search"], [role="banner"], .global-nav, #global-nav, #jobsearch, .yosegi-InlineWhatWhere, .jobs-search-box, [class*="jobs-search-box" i], [class*="global-search" i], [id*="keywordsearch" i], .search-reusables__filters-bar, [class*="filters-bar" i]'
         )
       ) {
         return true;
@@ -4190,8 +4198,19 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
         '#indeedApplyButton, [data-testid="indeedApplyButton-testId"], button[id*="indeedApply" i], a[id*="indeedApply" i], .jobsearch-IndeedApplyButton-newDesign button, .jobsearch-IndeedApplyButton-newDesign a, span.indeed-apply-widget button, span.indeed-apply-widget a, button[aria-label*="Apply now" i], a[aria-label*="Apply on company site" i]'
       ).filter((el) => isElementVisible(el) && !isButtonDisabled(el));
 
-      if (indeedCandidates.length > 0) {
-        const picked = indeedCandidates[0];
+      const picked =
+        indeedCandidates[0] ||
+        queryAllDeep(document, 'button, a[href], [role="button"]').find((el) => {
+          if (!isElementVisible(el) || isButtonDisabled(el)) return false;
+          if (isInsideSecondaryJobListOrCard(el)) return false;
+          return extractCleanButtonTexts(el).some((t) =>
+            /^(apply\s+now|apply\s+on\s+company\s+(site|website)|apply\s+externally)$/i.test(
+              t.trim()
+            )
+          );
+        });
+
+      if (picked) {
         const txt = extractCleanButtonTexts(picked).join(' ').toLowerCase();
         const isExternal = txt.includes('company site') || picked.tagName === 'A';
         return { el: picked, kind: isExternal ? 'external_redirect' : 'indeed_apply' };
@@ -5972,7 +5991,15 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
           }
           const rawQ = item.groupQuestion || item.label;
           const cleanQ = rawQ.replace(/\s*\*\s*$/, '').trim();
-          if (!cleanQ || seenMissingLabels.has(cleanQ.toLowerCase())) continue;
+          if (
+            !cleanQ ||
+            /\b(verification|security|authentication|otp|one[\s-]?time)\s+code(\s+digit)?\b/i.test(
+              cleanQ
+            ) ||
+            seenMissingLabels.has(cleanQ.toLowerCase())
+          ) {
+            continue;
+          }
           seenMissingLabels.add(cleanQ.toLowerCase());
           missingQuestions.push({
             question: cleanQ,
@@ -6024,7 +6051,15 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
         }
         const rawQ = item.groupQuestion || item.label;
         const cleanQ = rawQ.replace(/\s*\*\s*$/, '').trim();
-        if (!cleanQ || seenMissingLabels.has(cleanQ.toLowerCase())) continue;
+        if (
+          !cleanQ ||
+          /\b(verification|security|authentication|otp|one[\s-]?time)\s+code(\s+digit)?\b/i.test(
+            cleanQ
+          ) ||
+          seenMissingLabels.has(cleanQ.toLowerCase())
+        ) {
+          continue;
+        }
         seenMissingLabels.add(cleanQ.toLowerCase());
         missingQuestions.push({
           question: cleanQ,
@@ -7396,6 +7431,19 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
       analysis?.errorSummary ||
       visibleErrors[0] ||
       'Portal did not confirm submission (form still open — left tab open for inspection).';
+    if (
+      /\blocation\s+alert\b[\s\S]{0,90}\bonly\s+candidates\s+who\s+currently\s+reside\s+in\b/i.test(
+        `${errDetail} ${visibleErrors.join(' ')}`
+      )
+    ) {
+      const skipLocNote = `Skipped (employer hard residency filter): ${errDetail}`.slice(0, 500);
+      showBanner(skipLocNote, 'amber');
+      return {
+        status: 'skipped_portal_limit',
+        notes: skipLocNote,
+        closeTab: true,
+      };
+    }
     showBanner(`Not confirmed submitted: ${errDetail}`, 'red');
     return {
       status: 'needs_human_click',
@@ -8467,21 +8515,26 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
           };
         }
 
-        if (host.includes('naukri.com')) {
-          if (trigger.kind === 'external_redirect') {
-            // Wait up to 3.5s more in case Naukri's external redirect tab or same-tab redirect takes a moment
-            for (let k = 0; k < 5; k += 1) {
-              await sleep(650);
-              if (await checkPopupTabTransferred(application)) {
-                return { status: 'awaiting_popup_tab' };
-              }
-              if (!window.location.hostname.toLowerCase().includes('naukri.com') && redirectDepth < 2) {
-                return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
-              }
+        if (trigger.kind === 'external_redirect') {
+          // Wait up to 3.5s for external company-site popup tab or same-tab redirect across ALL portals (Indeed, Naukri, LinkedIn, Glassdoor)
+          for (let k = 0; k < 5; k += 1) {
+            await sleep(650);
+            if (await checkPopupTabTransferred(application)) {
+              return { status: 'awaiting_popup_tab' };
             }
-            return { status: 'awaiting_popup_tab' };
+            const curDom = extractRootDomain(window.location.href);
+            if (curDom && beforeClickDomain && curDom !== beforeClickDomain && redirectDepth < 2) {
+              return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
+            }
+            if (k === 1 && window.location.href === beforeClickUrl && trigger.el?.isConnected) {
+              await notifyBackgroundExpectingNavigation(application);
+              dispatchHumanClick(trigger.el);
+            }
           }
+          return { status: 'awaiting_popup_tab' };
+        }
 
+        if (host.includes('naukri.com')) {
           const naukriRes = await handleNaukriChatbotFlow(profile, application);
           if (naukriRes.status === 'redirected_same_tab' && redirectDepth < 2) {
             return executeAutonomousApplySteps(profile, application, redirectDepth + 1);
@@ -9124,6 +9177,22 @@ if (!window.__ROLEPILOT_CONTENT_V238__) {
       includeHtml5Invalid: false,
     });
     if (finalErrors.length > 0) {
+      if (
+        /\blocation\s+alert\b[\s\S]{0,90}\bonly\s+candidates\s+who\s+currently\s+reside\s+in\b/i.test(
+          finalErrors.join(' ')
+        )
+      ) {
+        const skipLocNote = `Skipped (employer hard residency filter): ${finalErrors[0]}`.slice(
+          0,
+          500
+        );
+        showBanner(skipLocNote, 'amber');
+        return {
+          status: 'skipped_portal_limit',
+          notes: skipLocNote,
+          closeTab: true,
+        };
+      }
       const errNote = `Portal form validation error: ${finalErrors[0]}`;
       showBanner(errNote, 'red');
       return {

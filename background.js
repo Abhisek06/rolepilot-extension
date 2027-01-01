@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.8';
+const EXTENSION_VERSION = '2.3.9';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -689,9 +689,30 @@ async function reportApplicationStatus(
     // best-effort status update
   }
   try {
-    await syncQueueFromServer();
+    const existingState = await getStoredState();
+    const prevQueue = Array.isArray(existingState.queue) ? existingState.queue : [];
+    const nextQueue = prevQueue
+      .map((item) =>
+        item.id === applicationId
+          ? {
+              ...item,
+              status,
+              notes: notes || item.notes || '',
+            }
+          : item
+      )
+      .filter(
+        (item) =>
+          item.status === 'queued_form' ||
+          item.status === 'needs_human_click' ||
+          item.status === 'skipped_portal_limit'
+      );
+    await chrome.storage.local.set({ queue: nextQueue });
+    const pendingCount = nextQueue.filter((q) => q.status === 'queued_form').length;
+    await chrome.action.setBadgeText({ text: pendingCount > 0 ? String(pendingCount) : '' });
+    await broadcastStatusToWebTabs();
   } catch {
-    // ignore transient sync failure
+    // ignore transient storage update failure
   }
 }
 

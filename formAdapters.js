@@ -315,7 +315,7 @@
       minInputsForForm: 1,
       requiresTypeaheadClick: true,
       modalSelectors: '[role="dialog"], .modal-dialog, .ReactModal__Content',
-      formRootSelectors: '[role="dialog"], form, main',
+      formRootSelectors: '[role="dialog"], .application-modal, main, body',
       nextButtonSelectors: 'button[data-test*="next" i]',
       submitButtonSelectors:
         '#apply-btn, button[data-test*="JobApplicationModal--SubmitButton" i], [role="dialog"] button[type="submit"]',
