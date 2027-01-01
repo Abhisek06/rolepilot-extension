@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.6
-if (!window.__ROLEPILOT_CONTENT_V236__) {
-  const CONTENT_SCRIPT_VER = '2.3.6';
-  window.__ROLEPILOT_CONTENT_V236__ = true;
+// Companion Content Script v2.3.7
+if (!window.__ROLEPILOT_CONTENT_V237__) {
+  const CONTENT_SCRIPT_VER = '2.3.7';
+  window.__ROLEPILOT_CONTENT_V237__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -1405,7 +1405,10 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     const tRoot = targetEl.getRootNode?.();
     const hRoot = hitEl.getRootNode?.();
     if (tRoot && tRoot !== document && tRoot === hRoot) {
-      if (targetEl.closest?.('button, label, a, [role="button"]') === hitEl.closest?.('button, label, a, [role="button"]')) {
+      if (
+        targetEl.closest?.('button, label, a, [role="button"]') ===
+        hitEl.closest?.('button, label, a, [role="button"]')
+      ) {
         return true;
       }
     }
@@ -1414,7 +1417,134 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       const linkedId = targetEl.getAttribute('for');
       if (hitEl.id === linkedId) return true;
     }
+    // Tight Stencil / Emotion / Web-Component button skin wrapper (e.g. Amazon A-to-Z <div class="css-..."> overlaying single <button>)
+    if (
+      !hitEl.closest?.(
+        '#onetrust-banner-sdk, #CybotCookiebotDialog, [class*="cookie" i], [id*="cookie" i]'
+      )
+    ) {
+      const tRect = targetEl.getBoundingClientRect?.();
+      if (tRect && tRect.width >= 8 && tRect.height >= 8) {
+        let wrap = targetEl.parentElement;
+        for (let d = 0; d < 2 && wrap && wrap !== document.body; d += 1) {
+          if (wrap.contains(hitEl)) {
+            const wRect = wrap.getBoundingClientRect();
+            const interactiveSibs = wrap.querySelectorAll('button, a[href], input, select, textarea').length;
+            if (
+              interactiveSibs <= 1 &&
+              wRect.width <= tRect.width + 36 &&
+              wRect.height <= tRect.height + 30
+            ) {
+              return true;
+            }
+          }
+          wrap = wrap.parentElement;
+        }
+      }
+    }
     return false;
+  }
+
+  let cookieBannerDismissAttemptedUrl = '';
+
+  async function dismissObstructingCookieBannerIfPresent(forceRetry = false) {
+    try {
+      const urlKey = window.location.href.split('#')[0];
+      if (!forceRetry && cookieBannerDismissAttemptedUrl === urlKey) return false;
+
+      // 1. Known OneTrust / Cookiebot / TrustArc reject-first, then accept fallback
+      const directCookieBtn =
+        queryAllDeep(
+          document,
+          '#onetrust-reject-all-handler, #CybotCookiebotDialogBodyButtonDecline, button[id*="cookie-reject" i], button[id*="reject-cookies" i], button[data-testid*="cookie-reject" i]'
+        ).find((b) => isElementVisible(b)) || null;
+
+      let btnToDismiss = directCookieBtn;
+
+      // 2. Custom floating Cookie Consent banner/dialog (e.g. Amazon A-to-Z "Cookie consent" -> "Continue without accepting" / "Accept all")
+      if (!btnToDismiss) {
+        const candidateRegions = queryAllDeep(
+          document,
+          'aside, section, [role="dialog"], [role="region"], [aria-label*="cookie" i], [id*="cookie" i], [class*="cookie" i], div'
+        ).filter((box) => {
+          if (!isElementVisible(box)) return false;
+          const r = box.getBoundingClientRect();
+          if (r.width < 180 || r.height < 50 || r.height > window.innerHeight * 0.75) return false;
+          if (
+            box.querySelectorAll(
+              'input:not([type="checkbox"]):not([type="hidden"]), textarea, select, input[type="file"]'
+            ).length > 0
+          ) {
+            return false;
+          }
+          const headingTxt = (
+            box.querySelector('h1, h2, h3, h4, [role="heading"]')?.textContent ||
+            box.getAttribute('aria-label') ||
+            ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim();
+          return /^(cookie\s*(consent|preferences|notice|settings|policy|banner)|manage\s*cookies|we\s*use\s*cookies|cookies\s+on\s+this\s+site)$/i.test(
+            headingTxt
+          );
+        });
+
+        for (const region of candidateRegions) {
+          const btns = Array.from(region.querySelectorAll('button, [role="button"]')).filter((b) =>
+            isElementVisible(b)
+          );
+          const rejectBtn = btns.find((b) =>
+            /^(continue\s+without\s+accepting|reject\s+all|reject\s+optional|decline(\s+all|\s+optional)?|essential\s+only|necessary\s+only|only\s+essential)$/i.test(
+              (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()
+            )
+          );
+          const acceptBtn = btns.find((b) =>
+            /^(accept\s+all|accept\s+cookies|allow\s+all|allow\s+cookies|got\s+it|i\s+accept|ok)$/i.test(
+              (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim()
+            )
+          );
+          btnToDismiss = rejectBtn || acceptBtn || null;
+          if (btnToDismiss) break;
+        }
+      }
+
+      if (!btnToDismiss) {
+        btnToDismiss =
+          queryAllDeep(
+            document,
+            '#onetrust-accept-btn-handler, #CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll, button[id*="cookie-accept" i], button[id*="accept-cookies" i], button[data-testid*="cookie-accept" i]'
+          ).find((b) => isElementVisible(b)) || null;
+      }
+
+      cookieBannerDismissAttemptedUrl = urlKey;
+      if (!btnToDismiss) return false;
+
+      if (window === window.top) {
+        const r = btnToDismiss.getBoundingClientRect();
+        const bx = Math.round(r.left + r.width / 2);
+        const by = Math.round(r.top + r.height / 2);
+        if (bx >= 2 && by >= 2 && bx <= window.innerWidth - 2 && by <= window.innerHeight - 2) {
+          const cdpOk = await chrome.runtime
+            .sendMessage({ type: 'CONTENT_CDP_TRUSTED_CLICK', x: bx, y: by })
+            .catch(() => null);
+          if (cdpOk?.ok) {
+            recordFlightEvent('input', 'dismissed_cookie_banner', {
+              text: (btnToDismiss.innerText || btnToDismiss.textContent || '').trim().slice(0, 40),
+            });
+            await new Promise((res) => setTimeout(res, 180));
+            return true;
+          }
+        }
+      }
+      dispatchHumanClick(btnToDismiss);
+      recordFlightEvent('input', 'dismissed_cookie_banner', {
+        text: (btnToDismiss.innerText || btnToDismiss.textContent || '').trim().slice(0, 40),
+      });
+      await new Promise((res) => setTimeout(res, 180));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function dispatchHumanClick(el) {
@@ -1441,6 +1571,32 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     return true;
   }
 
+  function findUnobstructedClickPoint(el) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return { point: null, hitEl: null };
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    const candidatePoints = [
+      [cx, cy],
+      [Math.round(rect.left + Math.max(6, rect.width * 0.22)), cy],
+      [Math.round(rect.left + Math.min(rect.width - 6, rect.width * 0.78)), cy],
+      [cx, Math.round(rect.top + Math.max(5, rect.height * 0.28))],
+      [cx, Math.round(rect.top + Math.min(rect.height - 5, rect.height * 0.72))],
+    ];
+    let firstHit = null;
+    for (const [px, py] of candidatePoints) {
+      if (px < 2 || py < 2 || px > window.innerWidth - 2 || py > window.innerHeight - 2) {
+        continue;
+      }
+      const hit = deepElementFromPoint(px, py);
+      if (!firstHit && hit) firstHit = hit;
+      if (!hit || isSameOrRelatedClickTarget(el, hit)) {
+        return { point: { x: px, y: py }, hitEl: hit };
+      }
+    }
+    return { point: null, hitEl: firstHit };
+  }
+
   async function dispatchTrustedOrHumanClick(el, labelHint = '') {
     if (!el) return false;
     try {
@@ -1456,45 +1612,51 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
 
     if (window === window.top) {
       try {
-        const rect = el.getBoundingClientRect();
-        const cx = Math.round(rect.left + rect.width / 2);
-        const cy = Math.round(rect.top + rect.height / 2);
-        const inViewport =
-          rect.width >= 4 &&
-          rect.height >= 4 &&
-          cx >= 2 &&
-          cy >= 2 &&
-          cx <= window.innerWidth - 2 &&
-          cy <= window.innerHeight - 2;
-
-        if (inViewport) {
-          const hitEl = deepElementFromPoint(cx, cy);
-          if (!hitEl || isSameOrRelatedClickTarget(el, hitEl)) {
-            const cdpResp = await chrome.runtime
-              .sendMessage({
-                type: 'CONTENT_CDP_TRUSTED_CLICK',
-                x: cx,
-                y: cy,
-              })
-              .catch(() => null);
-
-            if (cdpResp?.ok) {
-              recordFlightEvent('input', 'click_cdp_trusted', {
-                hint: labelHint.slice(0, 60),
-                tag: el.tagName?.toLowerCase() || '',
-                x: cx,
-                y: cy,
-              });
-              return true;
-            }
-          } else {
-            recordFlightEvent('input', 'click_obstructed_fallback_dom', {
-              hint: labelHint.slice(0, 60),
-              obstructedBy: `${hitEl.tagName?.toLowerCase() || ''}.${String(
-                hitEl.className || ''
-              ).slice(0, 50)}`,
-            });
+        let probe = findUnobstructedClickPoint(el);
+        if (!probe.point && probe.hitEl) {
+          // 1. If a floating cookie consent banner is obstructing the button, dismiss it and re-probe!
+          const dismissedCookie = await dismissObstructingCookieBannerIfPresent(true);
+          if (dismissedCookie) {
+            probe = findUnobstructedClickPoint(el);
           }
+        }
+        if (!probe.point && probe.hitEl) {
+          // 2. If a sticky header or sticky bottom bar covers block:'center', shift scroll position and re-probe!
+          try {
+            el.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' });
+            window.scrollBy(0, -120);
+          } catch {
+            // ignore
+          }
+          await new Promise((r) => setTimeout(r, 45));
+          probe = findUnobstructedClickPoint(el);
+        }
+
+        if (probe.point) {
+          const cdpResp = await chrome.runtime
+            .sendMessage({
+              type: 'CONTENT_CDP_TRUSTED_CLICK',
+              x: probe.point.x,
+              y: probe.point.y,
+            })
+            .catch(() => null);
+
+          if (cdpResp?.ok) {
+            recordFlightEvent('input', 'click_cdp_trusted', {
+              hint: labelHint.slice(0, 60),
+              tag: el.tagName?.toLowerCase() || '',
+              x: probe.point.x,
+              y: probe.point.y,
+            });
+            return true;
+          }
+        } else if (probe.hitEl) {
+          recordFlightEvent('input', 'click_obstructed_fallback_dom', {
+            hint: labelHint.slice(0, 60),
+            obstructedBy: `${probe.hitEl.tagName?.toLowerCase() || ''}.${String(
+              probe.hitEl.className || ''
+            ).slice(0, 50)}`,
+          });
         }
       } catch {
         // fall through to synthetic click
@@ -1811,23 +1973,28 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
   function readComboboxCurrentDisplayValue(combo) {
     if (!combo) return '';
     const isNoise = (s) =>
-      !s || /^(select|choose|--|please\s+select|type\s+to\s+search|search\.\.\.|none)$/i.test(s);
+      !s ||
+      /^(select|choose|--|please\s+select|select\s+an\s+option|type\s+to\s+search|search\.\.\.|none)$/i.test(
+        s
+      );
     const cleanPill = (raw) =>
       String(raw || '')
         .replace(/^[×✕✖]\s*/g, '')
         .replace(/\s*[×✕✖]$/g, '')
+        .replace(/^remove\s+/i, '')
         .replace(/\s+/g, ' ')
         .trim();
 
-    const rawVal = cleanPill(combo.value || '');
+    const searchInp = combo.tagName === 'INPUT' ? combo : combo.querySelector?.('input');
+    const rawVal = cleanPill(combo.value || searchInp?.value || '');
     if (!isNoise(rawVal)) return rawVal.slice(0, 140);
 
     let wrapper = combo.closest?.(
-      '.ant-select, .rc-select, .select__control, [class*="select-selector" i], [class*="select__control" i], [class*="select-wrapper" i], .field, .application-field, [class*="field" i]'
+      '.ant-select, .rc-select, .select__control, [class*="select-selector" i], [class*="select__control" i], [class*="select-wrapper" i], [class*="select-module" i], .field, .application-field, [class*="field" i]'
     );
     if (!wrapper) {
       let anc = combo.parentElement;
-      for (let d = 0; d < 4 && anc && anc !== document.body; d += 1) {
+      for (let d = 0; d < 5 && anc && anc !== document.body; d += 1) {
         if (anc.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 2) {
           wrapper = anc;
         } else {
@@ -1838,22 +2005,46 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     }
 
     if (wrapper) {
+      const ownLbl = typeof getCleanFieldLabel === 'function' ? getCleanFieldLabel(combo).toLowerCase() : '';
       const pillNodes = Array.from(
         wrapper.querySelectorAll(
-          '.ant-select-selection-item, .rc-select-selection-item, [class*="selection-item" i], .select__single-value, .select__multi-value__label, [class*="singleValue" i], [class*="single-value" i], [class*="multiValue" i], [class*="selected-value" i], [data-automation-id*="selectedItem" i]'
+          '.ant-select-selection-item, .rc-select-selection-item, [class*="selection-item" i], .select__single-value, .select__multi-value__label, [class*="singleValue" i], [class*="single-value" i], [class*="multiValue" i], [class*="selected-value" i], [data-automation-id*="selectedItem" i], [class*="pill-label" i], [class*="chip-label" i], [class*="tag-label" i], [class*="pill" i]:not(input):not(label):not([role="combobox"]), [class*="chip" i]:not(input):not(label):not([role="combobox"])'
         )
+      ).filter(
+        (n) =>
+          !n.contains(combo) &&
+          (!searchInp || !n.contains(searchInp)) &&
+          (n.children?.length || 0) <= 4
       );
       const vals = pillNodes
         .map((n) => cleanPill(n.getAttribute?.('title') || n.textContent || ''))
-        .filter((v) => !isNoise(v));
+        .filter((v) => !isNoise(v) && v.length <= 110 && (!ownLbl || v.toLowerCase() !== ownLbl));
       if (vals.length > 0) {
         return Array.from(new Set(vals)).join(', ').slice(0, 140);
+      }
+
+      const removeBtns = Array.from(
+        wrapper.querySelectorAll('button[aria-label^="Remove " i], [role="button"][aria-label^="Remove " i]')
+      );
+      const remVals = removeBtns
+        .map((b) => cleanPill(b.getAttribute('aria-label') || ''))
+        .filter((v) => !isNoise(v) && v.length <= 110);
+      if (remVals.length > 0) {
+        return Array.from(new Set(remVals)).join(', ').slice(0, 140);
       }
     }
 
     if (combo.tagName !== 'INPUT') {
       const txt = cleanPill(combo.innerText || combo.textContent || '');
-      if (!isNoise(txt)) return txt.slice(0, 140);
+      if (!isNoise(txt) && txt.length <= 120) return txt.slice(0, 140);
+    }
+
+    const stamped =
+      combo.dataset?.rolepilotComboSelectedValue ||
+      searchInp?.dataset?.rolepilotComboSelectedValue ||
+      '';
+    if (stamped && !extractNearestFieldError(combo)) {
+      return stamped.slice(0, 140);
     }
     return '';
   }
@@ -2240,6 +2431,16 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     return s;
   }
 
+  function normalizeOptionComparisonText(raw = '') {
+    return String(raw || '')
+      .replace(/[\u2018\u2019\u201B\u2032`]/g, "'")
+      .replace(/[\u201C\u201D\u2033]/g, '"')
+      .replace(/[\u2013\u2014]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
   const CITY_SYNONYM_VARIANTS = {
     bengaluru: ['bangalore', 'bengaluru'],
     bangalore: ['bengaluru', 'bangalore'],
@@ -2252,18 +2453,72 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     kochi: ['cochin', 'kochi'],
   };
 
+  const BACHELOR_DEGREE_VARIANTS = [
+    "bachelor's degree",
+    'bachelors degree',
+    "bachelor's",
+    'bachelors',
+    'bachelor of technology',
+    'bachelor of engineering',
+    'bachelor of science',
+    'bachelor',
+    'undergraduate',
+    'b.tech',
+    'b.e.',
+  ];
+  const MASTER_DEGREE_VARIANTS = [
+    "master's degree",
+    'masters degree',
+    "master's",
+    'masters',
+    'master of technology',
+    'master of science',
+    'master',
+    'postgraduate',
+    'graduate degree',
+    'm.tech',
+    'm.s.',
+    'mca',
+    'mba',
+  ];
+  const DOCTORATE_DEGREE_VARIANTS = ['doctorate', 'doctoral', 'ph.d.', 'phd', 'doctor of philosophy'];
+
   function expandTargetWithCitySynonyms(rawTarget = '') {
     const trimmed = String(rawTarget || '').trim();
     if (!trimmed) return [];
-    const lower = trimmed.toLowerCase();
+    const normLower = normalizeOptionComparisonText(trimmed);
     const out = [trimmed];
-    const headCity = lower.split(/[,•|/(-]/)[0].trim();
-    if (headCity && headCity !== lower && !out.some((x) => x.toLowerCase() === headCity)) {
-      out.push(headCity);
+    const pushUnique = (v) => {
+      const nv = normalizeOptionComparisonText(v);
+      if (nv && !out.some((x) => normalizeOptionComparisonText(x) === nv)) {
+        out.push(v);
+      }
+    };
+    if (normLower !== trimmed.toLowerCase()) {
+      pushUnique(normLower);
     }
-    const variants = CITY_SYNONYM_VARIANTS[lower] || CITY_SYNONYM_VARIANTS[headCity] || [];
+    const headCity = normLower.split(/[,•|/(-]/)[0].trim();
+    if (headCity && headCity !== normLower) {
+      pushUnique(headCity);
+    }
+    const variants = CITY_SYNONYM_VARIANTS[normLower] || CITY_SYNONYM_VARIANTS[headCity] || [];
     for (const v of variants) {
-      if (!out.some((x) => x.toLowerCase() === v)) out.push(v);
+      pushUnique(v);
+    }
+    if (
+      /^(b\.?\s*tech|b\.?\s*e\.?|b\.?\s*s\.?|b\.?\s*sc\.?|bca|bachelor('?s)?(\s+degree|\s+of\s+\w+)?|undergraduate)\b/i.test(
+        normLower
+      )
+    ) {
+      for (const dv of BACHELOR_DEGREE_VARIANTS) pushUnique(dv);
+    } else if (
+      /^(m\.?\s*tech|m\.?\s*e\.?|m\.?\s*s\.?|m\.?\s*sc\.?|mca|mba|master('?s)?(\s+degree|\s+of\s+\w+)?|post\s*graduate)\b/i.test(
+        normLower
+      )
+    ) {
+      for (const dv of MASTER_DEGREE_VARIANTS) pushUnique(dv);
+    } else if (/^(ph\.?\s*d\.?|doctorate|doctoral|doctor\s+of\s+philosophy)\b/i.test(normLower)) {
+      for (const dv of DOCTORATE_DEGREE_VARIANTS) pushUnique(dv);
     }
     return out;
   }
@@ -2308,19 +2563,19 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
           !/^(select|choose|--|none|please select|select an option)/i.test(o.text.trim())
       );
       const candidateTargets = expandTargetWithCitySynonyms(strVal).map((x) =>
-        x.toLowerCase().trim()
+        normalizeOptionComparisonText(x)
       );
 
       let matchedOpt = null;
       for (const normTarget of candidateTargets) {
+        if (!normTarget) continue;
         matchedOpt =
-          validOpts.find((o) => o.text.trim().toLowerCase() === normTarget) ||
-          validOpts.find((o) => o.value.trim().toLowerCase() === normTarget) ||
-          validOpts.find(
-            (o) =>
-              o.text.trim().toLowerCase().includes(normTarget) ||
-              (o.text.trim().length >= 3 && normTarget.includes(o.text.trim().toLowerCase()))
-          );
+          validOpts.find((o) => normalizeOptionComparisonText(o.text) === normTarget) ||
+          validOpts.find((o) => normalizeOptionComparisonText(o.value) === normTarget) ||
+          validOpts.find((o) => {
+            const ot = normalizeOptionComparisonText(o.text);
+            return ot && (ot.includes(normTarget) || (ot.length >= 3 && normTarget.includes(ot)));
+          });
         if (matchedOpt) break;
       }
 
@@ -2366,7 +2621,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     ) {
       return false;
     }
-    return /\b(consent|privacy\s*policy|privacy\s*notice|data\s*privacy|data\s*protection|data\s*processing|data\s*transfer|process\s*my\s*(personal\s*)?data|store\s*my\s*(personal\s*)?data|retain\s*my\s*data|gdpr|terms\s*(and|&)\s*conditions|terms\s*of\s*(use|service)|acknowledg(e|ment|ement)|i\s*agree|do\s*you\s*agree|hereby\s*(declare|certify|confirm|authorize)|information\s*(provided\s*)?is\s*(true|accurate|correct)|background\s*(verification|check)\s*consent|receive\s*(updates|communications)\s*about\s*(my|your)\s*application)\b/i.test(
+    return /\b(consent|privacy\s*policy|privacy\s*notice|data\s*privacy|data\s*protection|data\s*processing|data\s*transfer|process\s*my\s*(personal\s*)?data|store\s*my\s*(personal\s*)?data|retain\s*my\s*data|gdpr|terms\s*(and|&)\s*conditions|terms\s*of\s*(use|service)|acknowledg(e|ment|ement)|disclaimer|code\s*of\s*conduct|codeofconduct|candidate\s*conduct|attestation|i\s*agree|do\s*you\s*agree|hereby\s*(declare|certify|confirm|authorize)|information\s*(provided\s*)?is\s*(true|accurate|correct)|background\s*(verification|check)\s*consent|receive\s*(updates|communications)\s*about\s*(my|your)\s*application)\b/i.test(
       q
     );
   }
@@ -2394,22 +2649,25 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
   function selectRadioGroupOption(optionMap, targetValue) {
     if (!Array.isArray(optionMap) || optionMap.length === 0 || !targetValue) return false;
     const candidateTargets = expandTargetWithCitySynonyms(targetValue).map((x) =>
-      x.toLowerCase().trim()
+      normalizeOptionComparisonText(x)
     );
     let match = null;
     for (const normTarget of candidateTargets) {
+      if (!normTarget) continue;
       match =
-        optionMap.find((o) => o.text.toLowerCase().trim() === normTarget) ||
+        optionMap.find((o) => normalizeOptionComparisonText(o.text) === normTarget) ||
         (normTarget === 'true' || normTarget === 'yes'
-          ? optionMap.find((o) => /^(yes|i agree|i consent|agree|accept|acknowledge)$/i.test(o.text.trim()))
+          ? optionMap.find((o) =>
+              /^(yes|i agree|i consent|agree|accept|acknowledge)$/i.test(o.text.trim())
+            )
           : null) ||
         (normTarget === 'false' || normTarget === 'no'
           ? optionMap.find((o) => /^(no|i do not|disagree|decline)$/i.test(o.text.trim()))
           : null) ||
-        optionMap.find(
-          (o) =>
-            o.text.toLowerCase().includes(normTarget) || normTarget.includes(o.text.toLowerCase())
-        );
+        optionMap.find((o) => {
+          const ot = normalizeOptionComparisonText(o.text);
+          return ot && (ot.includes(normTarget) || normTarget.includes(ot));
+        });
       if (match) break;
     }
     if (!match) return false;
@@ -2488,22 +2746,18 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     const candidateTargets = expandTargetWithCitySynonyms(targetValue);
 
     for (const cand of candidateTargets) {
-      const q = String(cand || '').toLowerCase().trim();
+      const q = normalizeOptionComparisonText(cand);
       if (!q) continue;
       const exact = optNodes.find(
-        (n) => (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() === q
+        (n) => normalizeOptionComparisonText(n.innerText || n.textContent || '') === q
       );
       if (exact) return exact;
       const prefix = optNodes.find((n) =>
-        (n.innerText || n.textContent || '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .toLowerCase()
-          .startsWith(q)
+        normalizeOptionComparisonText(n.innerText || n.textContent || '').startsWith(q)
       );
       if (prefix) return prefix;
       const partial = optNodes.find((n) => {
-        const t = (n.innerText || n.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const t = normalizeOptionComparisonText(n.innerText || n.textContent || '');
         return t && (t.includes(q) || (t.length >= 3 && q.includes(t)));
       });
       if (partial) return partial;
@@ -2667,6 +2921,11 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
     );
     await sleep(60);
+    // Toggle-style listboxes (e.g. Amazon Stencil) ignore synthetic Escape and stay open unless toggled closed!
+    if (optNodes.length > 0 && getVisiblePopupOptions().length > 0) {
+      dispatchHumanClick(openTarget);
+      await sleep(60);
+    }
     return texts;
   }
 
@@ -2698,6 +2957,12 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     await sleep(240);
 
     let optNodes = getVisiblePopupOptions();
+    if (optNodes.length === 0) {
+      // If the toggle listbox was already open before our click and just toggled closed, re-open it once!
+      await dispatchTrustedOrHumanClick(openTarget, `listbox_reopen:${fieldLabel.slice(0, 28)}`);
+      await sleep(260);
+      optNodes = getVisiblePopupOptions();
+    }
     const combinedDesc = `${fieldLabel} ${getFieldDescriptor(lbEl)}`;
     let pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
 
@@ -2743,6 +3008,15 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     return inner || null;
   }
 
+  function resolveComboboxClickTarget(comboEl) {
+    if (!comboEl) return null;
+    return (
+      comboEl.closest?.(
+        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [class*="select-module" i], [class*="select-wrapper" i], [role="combobox"]'
+      ) || comboEl
+    );
+  }
+
   async function readComboboxOptionsPreview(comboEl) {
     if (!comboEl) return [];
     const searchInput = resolveComboboxSearchInput(comboEl);
@@ -2767,10 +3041,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       }
     }
 
-    const clickTarget =
-      comboEl.closest?.(
-        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
-      ) || comboEl;
+    const clickTarget = resolveComboboxClickTarget(comboEl);
     dispatchHumanClick(clickTarget);
     (searchInput || comboEl).focus?.();
     (searchInput || comboEl).dispatchEvent(
@@ -2807,7 +3078,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
   async function typeIntoComboboxInput(comboEl, text) {
     const targetInp = resolveComboboxSearchInput(comboEl);
     if (!targetInp) return;
-    if (String(text) === '') {
+    const strVal = String(text ?? '');
+    if (strVal === '') {
       const proto = window.HTMLInputElement.prototype;
       const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       if (nativeSetter) nativeSetter.call(targetInp, '');
@@ -2816,7 +3088,50 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       targetInp.dispatchEvent(new Event('change', { bubbles: true }));
       return;
     }
-    await setTrustedInputValue(targetInp, String(text), 'Combobox Search', true);
+
+    // For 3px-wide React-Select inputs (e.g. Greenhouse input.select__input, width=3px) and Octuple comboboxes:
+    // focus via parent .select__control click first if needed, then send CDP hardware text insertion directly to activeElement!
+    if (window === window.top) {
+      try {
+        const wrapperTarget = resolveComboboxClickTarget(comboEl) || targetInp;
+        targetInp.focus?.();
+        if (document.activeElement !== targetInp && isElementVisible(wrapperTarget)) {
+          await dispatchTrustedOrHumanClick(wrapperTarget, 'combobox_focus');
+          targetInp.focus?.();
+        }
+        const cdpResp = await chrome.runtime
+          .sendMessage({
+            type: 'CONTENT_CDP_TRUSTED_TYPE',
+            x: null,
+            y: null,
+            text: strVal,
+            clearExisting: true,
+          })
+          .catch(() => null);
+        if (cdpResp?.ok && (targetInp.value || '').trim().length > 0) {
+          recordFlightEvent('input', 'type_cdp_trusted', {
+            field: 'Combobox Search',
+            stuck: true,
+          });
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    await setTrustedInputValue(targetInp, strVal, 'Combobox Search', true);
+  }
+
+  async function waitForComboboxPopupOptions(pollDelays = [260, 340, 460]) {
+    let nodes = getVisiblePopupOptions();
+    if (nodes.length > 0) return nodes;
+    for (const ms of pollDelays) {
+      await sleep(ms);
+      nodes = getVisiblePopupOptions();
+      if (nodes.length > 0) return nodes;
+    }
+    return nodes;
   }
 
   async function selectCustomComboboxOption(comboEl, targetValue, fieldLabel = '') {
@@ -2828,10 +3143,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     }
     const searchInput = resolveComboboxSearchInput(comboEl);
     const canTypeSearch = Boolean(searchInput && !searchInput.readOnly);
-    const clickTarget =
-      comboEl.closest?.(
-        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [role="combobox"]'
-      ) || comboEl;
+    const clickTarget = resolveComboboxClickTarget(comboEl);
 
     await dispatchTrustedOrHumanClick(clickTarget, `combobox_open:${fieldLabel.slice(0, 30)}`);
     (searchInput || comboEl).focus?.();
@@ -2873,10 +3185,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
         if (pickNode) break;
         if (canTypeSearch) {
-          await typeIntoComboboxInput(searchInput, '');
-          await typeIntoComboboxInput(searchInput, tok);
-          await sleep(340);
-          optNodes = getVisiblePopupOptions();
+          await typeIntoComboboxInput(comboEl, tok);
+          optNodes = await waitForComboboxPopupOptions([260, 340, 460]);
           pickNode = findBestPopupOptionMatch(optNodes, tok, combinedDesc);
           if (pickNode) break;
         }
@@ -2888,10 +3198,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       pickNode = findBestPopupOptionMatch(optNodes, targetValue, combinedDesc);
       if (!pickNode && canTypeSearch) {
         for (const fallbackTerm of ['Other', 'Not Listed', 'Others']) {
-          await typeIntoComboboxInput(searchInput, '');
-          await typeIntoComboboxInput(searchInput, fallbackTerm);
-          await sleep(340);
-          optNodes = getVisiblePopupOptions();
+          await typeIntoComboboxInput(comboEl, fallbackTerm);
+          optNodes = await waitForComboboxPopupOptions([240, 320]);
           pickNode = findBestPopupOptionMatch(optNodes, fallbackTerm, combinedDesc);
           if (pickNode) break;
         }
@@ -2906,7 +3214,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       )
     ) {
       if (canTypeSearch && searchInput.value) {
-        await typeIntoComboboxInput(searchInput, '');
+        await typeIntoComboboxInput(comboEl, '');
         await sleep(220);
       }
       optNodes = getVisiblePopupOptions();
@@ -2931,7 +3239,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       /\b(upload\s+your\s+resume|select\s+(a\s+)?resume|choose\s+(a\s+)?resume)\b/i.test(combinedDesc)
     ) {
       if (canTypeSearch && searchInput.value) {
-        await typeIntoComboboxInput(searchInput, '');
+        await typeIntoComboboxInput(comboEl, '');
         await sleep(200);
       }
       optNodes = getVisiblePopupOptions();
@@ -2942,8 +3250,23 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     }
 
     if (pickNode) {
+      const pickedLabel = (pickNode.innerText || pickNode.textContent || String(targetValue))
+        .replace(/^[×✕✖]\s*/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
       await dispatchTrustedOrHumanClick(pickNode, `combobox_opt:${fieldLabel.slice(0, 30)}`);
       await sleep(160);
+      try {
+        if (pickedLabel) {
+          comboEl.dataset.rolepilotComboSelectedValue = pickedLabel;
+          if (searchInput && searchInput !== comboEl) {
+            searchInput.dataset.rolepilotComboSelectedValue = pickedLabel;
+          }
+        }
+      } catch {
+        // ignore dataset write errors
+      }
       // Close multi-select / Eightfold Octuple dropdown popup cleanly so it doesn't stay open over fields below
       (searchInput || comboEl).dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true })
@@ -3678,18 +4001,32 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     const host = window.location.hostname.toLowerCase();
     const path = window.location.pathname.toLowerCase();
 
-    // 1. Naukri dedicated Apply buttons
+    // 1. Naukri dedicated Apply & Company-Site Redirect buttons
     if (host.includes('naukri.com')) {
       const directApply = queryAllDeep(
         document,
         '#apply-button, .apply-button, button[id*="apply-button"]:not(#company-site-button)'
-      ).find((el) => isElementVisible(el) && !isButtonDisabled(el));
+      ).find((el) => {
+        if (!isElementVisible(el) || isButtonDisabled(el)) return false;
+        const t = extractCleanButtonTexts(el).join(' ').toLowerCase();
+        return !/\bcompany\s+(site|website)\b/.test(t);
+      });
       if (directApply) return { el: directApply, kind: 'naukri_direct' };
 
-      const companySiteBtn = queryAllDeep(
-        document,
-        '#company-site-button, button[id*="company-site" i]'
-      ).find((el) => isElementVisible(el) && !isButtonDisabled(el));
+      const companySiteBtn =
+        queryAllDeep(
+          document,
+          '#company-site-button, .company-site-button, button[id*="company-site" i], button[class*="company-site" i], a[id*="company-site" i], a[class*="company-site" i]'
+        ).find((el) => isElementVisible(el) && !isButtonDisabled(el)) ||
+        queryAllDeep(document, 'button, a[href], [role="button"]').find((el) => {
+          if (!isElementVisible(el) || isButtonDisabled(el)) return false;
+          if (isInsideSecondaryJobListOrCard(el)) return false;
+          return extractCleanButtonTexts(el).some((t) =>
+            /^(apply\s+on\s+company\s+(site|website)|go\s+to\s+company\s+(site|website)|visit\s+company\s+(site|website))$/i.test(
+              t.trim()
+            )
+          );
+        });
       if (companySiteBtn) return { el: companySiteBtn, kind: 'external_redirect' };
     }
 
@@ -3955,7 +4292,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     const ignorePattern =
       /\b(sign in with|log in with|apply with linkedin|start apply with linkedin|refer a friend|share job|save job|saved|job alert|create alert|set alert|notify me|talent community|subscribe|newsletter|apply filters|clear filters|cancel|close|cookie)\b/i;
     const exactPrimaryApplyPattern =
-      /^(apply|apply now|apply with resume|autofill with resume|apply manually|apply with indeed|continue applying|quick apply|1-click apply|one-click apply|easy apply|apply for this job|apply for this role|apply for this position|apply to this job|apply on company site|apply online|i'm interested|im interested|start application|begin application|submit resume|register and apply|login to apply)$/i;
+      /^(apply|apply now|apply with resume|autofill with resume|apply manually|apply with indeed|continue applying|quick apply|1-click apply|one-click apply|easy apply|apply for this job|apply for this role|apply for this position|apply to this job|apply on company site|apply on company website|go to company site|go to company website|visit company site|visit company website|apply online|i'm interested|im interested|start application|begin application|submit resume|register and apply|login to apply)$/i;
 
     const genuineFormAlreadyOpen = hasGenuineApplicationFormOnScreen();
     const mainH1 = document.querySelector('h1');
@@ -3987,7 +4324,9 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
           break;
         }
         if (
-          /^(apply|easy apply|quick apply|continue applying|autofill with resume)\b/i.test(txt) &&
+          /^(apply|easy apply|quick apply|continue applying|autofill with resume|go to company site)\b/i.test(
+            txt
+          ) &&
           txt.split(/\s+/).length <= 8
         ) {
           matchedText = txt;
@@ -4047,13 +4386,15 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         score += 30;
       }
 
-      scoredCandidates.push({ el, score, docTop });
+      scoredCandidates.push({ el, score, docTop, matchedText });
     }
 
     if (scoredCandidates.length === 0) return null;
 
     scoredCandidates.sort((a, b) => b.score - a.score || a.docTop - b.docTop);
-    return { el: scoredCandidates[0].el, kind: 'generic_apply' };
+    const best = scoredCandidates[0];
+    const isExtRedirect = /\bcompany\s+(site|website)\b/i.test(best.matchedText || '');
+    return { el: best.el, kind: isExtRedirect ? 'external_redirect' : 'generic_apply' };
   }
 
   function findFormActionButtons(root = document, options = {}) {
@@ -4560,8 +4901,14 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     };
   }
 
-  async function fillAndValidateVisibleForm(profile, application, passDepth = 0) {
+  async function fillAndValidateVisibleForm(
+    profile,
+    application,
+    passDepth = 0,
+    alreadyFilledSet = null
+  ) {
     const root = getActiveFormRoot();
+    const sessionFilledEls = alreadyFilledSet || new Set();
     const { attachedCount, requiredNonResumeLabel } =
       passDepth === 0
         ? attachResumePdfToFileInputs(profile, root)
@@ -4627,9 +4974,14 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       const label = getCleanFieldLabel(combo) || fieldId;
       const required = isFieldRequired(combo);
 
+      // Never re-open or toggle a multi-select combobox already filled in an earlier passDepth of the same step!
       if (
-        existingComboVal &&
-        !/^(select|choose|--|please\s+select|type\s+to\s+search)$/i.test(existingComboVal)
+        sessionFilledEls.has(combo) ||
+        (comboWrapper && sessionFilledEls.has(comboWrapper)) ||
+        (existingComboVal &&
+          !/^(select|choose|--|please\s+select|select\s+an\s+option|type\s+to\s+search)$/i.test(
+            existingComboVal
+          ))
       ) {
         taggedFieldMap.set(fieldId, {
           el: combo,
@@ -4643,6 +4995,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
 
       const savedCombo = lookupSavedAnswer(label, profile.customAnswers);
       if (savedCombo !== null && (await selectCustomComboboxOption(combo, savedCombo, label))) {
+        sessionFilledEls.add(combo);
+        if (comboWrapper) sessionFilledEls.add(comboWrapper);
         filledCount += 1;
         changedDropdownOrRadio = true;
         taggedFieldMap.set(fieldId, { el: combo, kind: 'combobox', label, required, options: [] });
@@ -4662,6 +5016,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       if (isConsentOrAgreementQuestion(label)) {
         const affirm = pickAffirmativeOption(options) || 'Yes';
         if (await selectCustomComboboxOption(combo, affirm, label)) {
+          sessionFilledEls.add(combo);
+          if (comboWrapper) sessionFilledEls.add(comboWrapper);
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(140, 300);
@@ -4676,6 +5032,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         required,
         options,
         el: combo,
+        wrapperEl: comboWrapper || null,
       });
     }
 
@@ -4712,16 +5069,21 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       const wrapperBox = lbEl.closest?.(
         '.field, .application-field, .form-group, [data-automation-id*="formField" i], [class*="field" i], [class*="question" i]'
       );
-      const label = getCleanFieldLabel(lbEl) || getCleanFieldLabel(wrapperBox) || fieldId;
-      const required = isFieldRequired(lbEl, wrapperBox);
       const currentVal = getListboxButtonCurrentValue(lbEl);
+      let label = getCleanFieldLabel(lbEl) || getCleanFieldLabel(wrapperBox) || fieldId;
+      // When a <label> wraps the <button> (e.g. Amazon A-to-Z Stencil: "Question* Select an option"), strip the button's trailing currentVal!
+      if (currentVal && label.length > currentVal.length + 4 && label.endsWith(currentVal)) {
+        label = label.slice(0, label.length - currentVal.length).trim();
+      }
+      const required = isFieldRequired(lbEl, wrapperBox);
 
       if (
-        currentVal &&
-        !/^(select|choose|--|none|please\s+select|select\s+one|select\s+an\s+option)$/i.test(
-          currentVal
-        ) &&
-        currentVal.toLowerCase() !== label.toLowerCase()
+        sessionFilledEls.has(lbEl) ||
+        (currentVal &&
+          !/^(select|choose|--|none|please\s+select|select\s+one|select\s+an\s+option)$/i.test(
+            currentVal
+          ) &&
+          currentVal.toLowerCase() !== label.toLowerCase())
       ) {
         taggedFieldMap.set(fieldId, {
           el: lbEl,
@@ -4735,6 +5097,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
 
       const savedLb = lookupSavedAnswer(label, profile.customAnswers);
       if (savedLb !== null && (await selectListboxButtonOption(lbEl, savedLb, label))) {
+        sessionFilledEls.add(lbEl);
         filledCount += 1;
         changedDropdownOrRadio = true;
         taggedFieldMap.set(fieldId, {
@@ -4760,6 +5123,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       if (isConsentOrAgreementQuestion(label)) {
         const affirm = pickAffirmativeOption(options) || 'Yes';
         if (await selectListboxButtonOption(lbEl, affirm, label)) {
+          sessionFilledEls.add(lbEl);
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(140, 280);
@@ -4816,7 +5180,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       taggedFieldMap.set(fieldId, { el, kind, label, required, options });
 
       let alreadyHasValue =
-        el.tagName === 'SELECT'
+        sessionFilledEls.has(el) ||
+        (el.tagName === 'SELECT'
           ? Boolean(
               el.value &&
                 el.selectedIndex >= 0 &&
@@ -4824,10 +5189,10 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
                   (el.options[el.selectedIndex]?.text || '').trim()
                 )
             )
-          : Boolean(el.value && el.value.trim().length > 0);
+          : Boolean(el.value && el.value.trim().length > 0));
 
       // Override portal pre-filled today's date/month ("Dec 2026" / "2026-12" / "Present") on past Start Date / Joining Date fields!
-      if (alreadyHasValue && isPastStartDateField(`${label} ${desc}`)) {
+      if (alreadyHasValue && !sessionFilledEls.has(el) && isPastStartDateField(`${label} ${desc}`)) {
         const curRaw =
           el.tagName === 'SELECT'
             ? (el.options[el.selectedIndex]?.text || el.value || '').trim()
@@ -4842,6 +5207,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       if (el.tagName === 'SELECT') {
         const savedSel = lookupSavedAnswer(label, profile.customAnswers);
         if (savedSel !== null && setReactSafeValue(el, savedSel, label)) {
+          sessionFilledEls.add(el);
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(120, 260);
@@ -4850,6 +5216,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         if (isConsentOrAgreementQuestion(label)) {
           const affirm = pickAffirmativeOption(options) || 'Yes';
           if (setReactSafeValue(el, affirm, label)) {
+            sessionFilledEls.add(el);
             filledCount += 1;
             changedDropdownOrRadio = true;
             await humanPause(120, 260);
@@ -4862,6 +5229,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
           if (shouldCheckTypeahead(el, label)) {
             await tryClickTypeaheadSuggestion(el, exactVal, label);
           }
+          sessionFilledEls.add(el);
           filledCount += 1;
           await humanPause(110, 240);
           continue;
@@ -4934,10 +5302,11 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         container,
       });
 
-      if (groupRadios.some((r) => r.checked)) continue;
+      if (groupRadios.some((r) => r.checked || sessionFilledEls.has(r))) continue;
 
       const savedRadio = lookupSavedAnswer(questionLabel, profile.customAnswers);
       if (savedRadio !== null && selectRadioGroupOption(optionMap, savedRadio)) {
+        groupRadios.forEach((r) => sessionFilledEls.add(r));
         filledCount += 1;
         changedDropdownOrRadio = true;
         await humanPause(120, 260);
@@ -4950,6 +5319,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       ) {
         const affirm = pickAffirmativeOption(optionTexts) || 'Yes';
         if (selectRadioGroupOption(optionMap, affirm)) {
+          groupRadios.forEach((r) => sessionFilledEls.add(r));
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(120, 260);
@@ -5010,10 +5380,13 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         container,
       });
 
-      if (ariaRadios.some((r) => r.getAttribute('aria-checked') === 'true')) continue;
+      if (sessionFilledEls.has(rg) || ariaRadios.some((r) => r.getAttribute('aria-checked') === 'true')) {
+        continue;
+      }
 
       const savedVal = lookupSavedAnswer(questionLabel, profile.customAnswers);
       if (savedVal !== null && selectRadioGroupOption(optionMap, savedVal)) {
+        sessionFilledEls.add(rg);
         filledCount += 1;
         changedDropdownOrRadio = true;
         await humanPause(120, 260);
@@ -5026,6 +5399,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       ) {
         const affirm = pickAffirmativeOption(optionTexts) || 'Yes';
         if (selectRadioGroupOption(optionMap, affirm)) {
+          sessionFilledEls.add(rg);
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(120, 260);
@@ -5088,16 +5462,19 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         container: box,
       });
 
-      const alreadySelected = btns.some(
-        (b) =>
-          b.getAttribute('aria-pressed') === 'true' ||
-          b.getAttribute('aria-checked') === 'true' ||
-          /\b(active|selected|checked)\b/i.test(b.className || '')
-      );
+      const alreadySelected =
+        sessionFilledEls.has(box) ||
+        btns.some(
+          (b) =>
+            b.getAttribute('aria-pressed') === 'true' ||
+            b.getAttribute('aria-checked') === 'true' ||
+            /\b(active|selected|checked)\b/i.test(b.className || '')
+        );
       if (alreadySelected) continue;
 
       const savedPill = lookupSavedAnswer(questionLabel, profile.customAnswers);
       if (savedPill !== null && selectRadioGroupOption(optionMap, savedPill)) {
+        sessionFilledEls.add(box);
         filledCount += 1;
         changedDropdownOrRadio = true;
         await humanPause(120, 260);
@@ -5107,6 +5484,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       if (isConsentOrAgreementQuestion(questionLabel)) {
         const affirm = pickAffirmativeOption(texts) || 'Yes';
         if (selectRadioGroupOption(optionMap, affirm)) {
+          sessionFilledEls.add(box);
           filledCount += 1;
           changedDropdownOrRadio = true;
           await humanPause(120, 260);
@@ -5153,6 +5531,39 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       return info;
     };
 
+    const extractSingleCheckboxQuestionContext = (cb, immediateLbl) => {
+      let anc = cb.parentElement;
+      for (let d = 0; d < 6 && anc && anc !== document.body; d += 1) {
+        const ctrlCnt = anc.querySelectorAll(
+          'input:not([type="hidden"]), select, textarea, [role="checkbox"], [role="combobox"]'
+        ).length;
+        if (ctrlCnt > 2) break;
+        const promptNodes = anc.querySelectorAll(
+          'legend, h2, h3, h4, p, [class*="label" i], [class*="title" i], [class*="question" i], [class*="prompt" i]'
+        );
+        for (const n of promptNodes) {
+          if (n.contains(cb)) continue;
+          const t = (n.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t.length >= 5 && t.toLowerCase() !== immediateLbl.toLowerCase()) {
+            return t.slice(0, 220);
+          }
+        }
+        const rawBlock = (anc.innerText || anc.textContent || '').replace(/\s+/g, ' ').trim();
+        if (rawBlock.length >= 8 && rawBlock.length <= 360 && rawBlock.toLowerCase() !== immediateLbl.toLowerCase()) {
+          const stripped = rawBlock.replace(new RegExp(`\\b${immediateLbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i'), '').trim();
+          if (stripped.length >= 5) return stripped.slice(0, 220);
+        }
+        anc = anc.parentElement;
+      }
+      const humanizedName = `${cb.name || ''} ${cb.id || ''}`
+        .replace(/-\d+(?:-\d+)*$/g, '')
+        .replace(/\bq_cust_/gi, ' ')
+        .replace(/[_-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return humanizedName.slice(0, 160);
+    };
+
     for (const cb of allCheckboxes) {
       const isChecked =
         cb.tagName === 'INPUT'
@@ -5170,22 +5581,36 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       }
 
       const { groupBox, isMultiGroup, groupHeading, groupRequired } = getCheckboxGroupInfo(cb);
-      const effectiveLabel =
+      let effectiveLabel =
         isMultiGroup &&
         groupHeading &&
         !lbl.toLowerCase().includes(groupHeading.toLowerCase().slice(0, 20))
           ? `${groupHeading} — Option: ${lbl}`
           : lbl;
 
+      // When a single checkbox's immediate <label> is just "Yes" / "I agree" / "Accept" (e.g. Microsoft Eightfold Acknowledgment_q_cust_disclaimer & Candidatecodeofconduct), include the enclosing question or name!
+      if (
+        !isMultiGroup &&
+        /^(yes|i\s*agree|agree|i\s*accept|accept|i\s*acknowledge|acknowledge|acknowledged|i\s*confirm|confirm|i\s*consent|consent)\s*\*?$/i.test(
+          lbl.trim()
+        )
+      ) {
+        const extraCtx = extractSingleCheckboxQuestionContext(cb, lbl.trim());
+        if (extraCtx) {
+          effectiveLabel = `${extraCtx} — ${lbl.trim()}`;
+        }
+      }
+
+      const consentProbe = `${effectiveLabel} ${(cb.name || '').replace(/[_-]+/g, ' ')} ${(cb.id || '').replace(/[_-]+/g, ' ')}`;
       const isOptionalMarketing =
         /\b(marketing|promotional|newsletter|send\s+me\s+job\s+alerts|email\s+me\s+similar\s+jobs)\b/i.test(
-          effectiveLabel
+          consentProbe
         ) && !isFieldRequired(cb);
       if (isOptionalMarketing) continue;
 
       const isCoreConsent =
-        isConsentOrAgreementQuestion(effectiveLabel) &&
-        !/\b(marketing|promotional|newsletter)\b/i.test(effectiveLabel);
+        isConsentOrAgreementQuestion(consentProbe) &&
+        !/\b(marketing|promotional|newsletter)\b/i.test(consentProbe);
       const required = isFieldRequired(cb) || isCoreConsent || groupRequired;
 
       fieldSeq += 1;
@@ -5198,7 +5623,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         options: ['true', 'false'],
       });
 
-      if (isChecked) continue;
+      if (isChecked || sessionFilledEls.has(cb)) continue;
 
       const savedCb =
         lookupSavedAnswer(effectiveLabel, profile.customAnswers) ??
@@ -5206,6 +5631,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       if (savedCb !== null) {
         const shouldCheck = /^(yes|true|checked|1|i agree|agree|i consent)$/i.test(savedCb);
         setCheckboxControlState(cb, shouldCheck);
+        sessionFilledEls.add(cb);
         if (shouldCheck) {
           filledCount += 1;
           await humanPause(110, 230);
@@ -5213,9 +5639,10 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         continue;
       }
 
-      // Always check mandatory consent / privacy / data-processing / terms / accuracy declaration checkboxes
+      // Always check mandatory consent / privacy / data-processing / disclaimer / code-of-conduct / terms checkboxes
       if (isCoreConsent) {
         if (setCheckboxControlState(cb, true)) {
+          sessionFilledEls.add(cb);
           filledCount += 1;
           await humanPause(110, 230);
           continue;
@@ -5248,6 +5675,8 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         company: application?.company || '',
         roleTitle: application?.roleTitle || '',
         sourcePortal: application?.sourcePortal || detectPortalLabel(),
+        jobLocation: application?.location || '',
+        pageUrl: window.location.href.split('?')[0],
         fields: itemsToResolve.map((item) => ({
           fieldId: item.fieldId,
           label: item.label,
@@ -5273,6 +5702,10 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
 
         if (item.kind === 'radio' && item.optionMap) {
           if (selectRadioGroupOption(item.optionMap, decision.value)) {
+            item.optionMap.forEach((o) => {
+              if (o.radio) sessionFilledEls.add(o.radio);
+              if (o.el) sessionFilledEls.add(o.el);
+            });
             filledCount += 1;
             changedDropdownOrRadio = true;
             item.filled = true;
@@ -5286,12 +5719,15 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
             valLower.includes('agree') ||
             valLower.includes('checked');
           if (setCheckboxControlState(item.el, shouldCheck)) {
+            sessionFilledEls.add(item.el);
             if (shouldCheck) filledCount += 1;
             item.filled = true;
             await humanPause(110, 230);
           }
         } else if (item.kind === 'combobox' && item.el) {
           if (await selectCustomComboboxOption(item.el, decision.value, item.label)) {
+            sessionFilledEls.add(item.el);
+            if (item.wrapperEl) sessionFilledEls.add(item.wrapperEl);
             filledCount += 1;
             changedDropdownOrRadio = true;
             item.filled = true;
@@ -5299,6 +5735,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
           }
         } else if (item.kind === 'listbox_button' && item.el) {
           if (await selectListboxButtonOption(item.el, decision.value, item.label)) {
+            sessionFilledEls.add(item.el);
             filledCount += 1;
             changedDropdownOrRadio = true;
             item.filled = true;
@@ -5310,6 +5747,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
             if (isTypeahead) {
               await tryClickTypeaheadSuggestion(item.el, decision.value, item.label);
             }
+            sessionFilledEls.add(item.el);
             filledCount += 1;
             if (item.kind === 'select') changedDropdownOrRadio = true;
             item.filled = true;
@@ -5333,6 +5771,7 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         ).some(
           (el) =>
             !handledElements.has(el) &&
+            !sessionFilledEls.has(el) &&
             !isNonApplicationChromeControl(el) &&
             (isElementVisible(el) ||
               isControlOrLabelVisible(el) ||
@@ -5344,7 +5783,12 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
         );
 
       if (hasNewlyMountedControls) {
-        const subPass = await fillAndValidateVisibleForm(profile, application, passDepth + 1);
+        const subPass = await fillAndValidateVisibleForm(
+          profile,
+          application,
+          passDepth + 1,
+          sessionFilledEls
+        );
         filledCount += subPass.filledCount;
         if (!subPass.aiSucceeded) {
           aiSucceeded = false;
@@ -7238,6 +7682,11 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
       const bodyLower = (document.body?.innerText || '').slice(0, 4000).toLowerCase();
       if (
         bodyLower.includes('no longer accepting applications') ||
+        bodyLower.includes("page you are looking for doesn't exist") ||
+        bodyLower.includes("page you're looking for doesn't exist") ||
+        bodyLower.includes('this job is no longer available') ||
+        bodyLower.includes('this job has expired') ||
+        bodyLower.includes('position has been filled') ||
         /\b(redirecting\s+(you\s+)?to|please\s+wait\s+while\s+we\s+redirect)\b/.test(bodyLower)
       ) {
         return;
@@ -7277,6 +7726,36 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
     return /\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit\s*exceeded|error\s*1015|you\s*are\s*being\s*rate\s*limited|unusual\s*traffic\s*from\s*your\s*computer|access\s*temporarily\s*blocked)\b/i.test(
       `${title} ${text}`
     );
+  }
+
+  function detectClosedOrDeadJobPage() {
+    const rawText = `${document.title || ''} ${(document.body?.innerText || '').slice(0, 5000)}`
+      .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+
+    // Unconditional closed-job phrases (safe even if job header/nav inputs exist)
+    if (
+      rawText.includes('no longer accepting applications') ||
+      rawText.includes('this job has expired') ||
+      rawText.includes('job posting has expired') ||
+      rawText.includes('position has been filled')
+    ) {
+      return true;
+    }
+
+    // Dead / 404 / unavailable job pages ONLY when 0 application inputs, 0 open modals, and 0 apply triggers exist!
+    if (
+      !hasOpenApplicationModal() &&
+      countVisibleFormInputs() === 0 &&
+      !findInitialApplyTrigger() &&
+      !findEmbeddedAtsIframe()
+    ) {
+      return /\b(the\s+page\s+you(\s+are|'re)\s+looking\s+for\s+doesn't\s+exist|this\s+job\s+(posting\s+)?is\s+no\s+longer\s+(available|open|active)|job\s+you\s+are\s+trying\s+to\s+view\s+is\s+no\s+longer|requisition\s+is\s+(closed|no\s+longer\s+available)|sorry,\s+this\s+(job|position)\s+(is\s+closed|has\s+been\s+closed|no\s+longer\s+exists)|404\s*[-–:]?\s*page\s+not\s+found|job\s+not\s+found)\b/i.test(
+        rawText
+      );
+    }
+    return false;
   }
 
   async function executeAutonomousApplySteps(profile, application, redirectDepth = 0) {
@@ -7362,20 +7841,22 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
 
     const host = window.location.hostname.toLowerCase();
 
-    // Check closed / expired job banners on LinkedIn & Indeed
-    const earlyBodyText = (document.body?.innerText || '').slice(0, 5000).toLowerCase();
-    if (
-      earlyBodyText.includes('no longer accepting applications') ||
-      earlyBodyText.includes('this job has expired') ||
-      earlyBodyText.includes('position has been filled')
-    ) {
-      showBanner('Job is closed / no longer accepting applications — skipped cleanly.', 'amber');
+    // Check closed / expired / dead 404 job pages (e.g. LinkedIn, Indeed, Workday "The page you are looking for doesn't exist.")
+    if (detectClosedOrDeadJobPage()) {
+      recordFlightEvent('init', 'closed_or_dead_job_skipped', {
+        host,
+        url: window.location.href.split('?')[0],
+      });
+      showBanner('Job posting expired or no longer exists on portal — skipped cleanly.', 'amber');
       return {
         status: 'skipped_portal_limit',
-        notes: 'Job is closed / no longer accepting applications on portal.',
+        notes: 'Job posting expired or no longer exists on portal — skipped cleanly.',
         closeTab: true,
       };
     }
+
+    // Dismiss floating Cookie Consent overlays (e.g. Amazon A-to-Z "Cookie consent") before interacting with buttons/forms
+    await dismissObstructingCookieBannerIfPresent();
 
     // 2. Embedded cross-origin ATS iframe already open on page (e.g. Indeed SmartApply or Greenhouse embed)?
     if (findEmbeddedAtsIframe()) {
@@ -7679,7 +8160,9 @@ if (!window.__ROLEPILOT_CONTENT_V236__) {
               el: pickedEl,
               kind: APPLY_WITH_RESUME_ACTION_REGEX.test(pickedText)
                 ? 'apply_with_resume'
-                : 'ai_detected_apply',
+                : /\bcompany\s+(site|website)\b/i.test(pickedText)
+                  ? 'external_redirect'
+                  : 'ai_detected_apply',
               label: (pickedText || 'Apply').slice(0, 48),
             };
           }

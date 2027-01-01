@@ -137,6 +137,8 @@
       minInputsForForm: 1,
       requiresTypeaheadClick: true,
       modalSelectors: '.chatbot_DrawerContentWrapper, [class*="chatbot_Drawer" i]',
+      applyButtonSelectors:
+        '#apply-button, .apply-button, #company-site-button, .company-site-button, button[id*="company-site" i], button[class*="company-site" i], a[id*="company-site" i], a[class*="company-site" i]',
       nextButtonSelectors: '.sendMsg, .chatbot_SendButton, button[class*="save" i]',
       submitButtonSelectors: 'button[id*="submit" i], .sendMsg',
       errorSelectors: '.err-msg, .erLbl, [class*="error" i]',
@@ -352,6 +354,25 @@
         '[role="alert"], .error, .error-message, .field-error, [class*="error-text" i]',
       googleSsoSelectors:
         'a[href*="google_auth" i], a[href*="provider=google" i], button[data-test-id*="google" i], a[data-test-id*="google" i], [data-testid*="google" i], button[aria-label*="Google" i], a[aria-label*="Google" i], [class*="google-login" i], [class*="google-btn" i], [class*="sso-google" i]',
+    },
+    {
+      id: 'amazon_jobs',
+      label: 'Amazon Jobs & A-to-Z Career Portal',
+      match: (host) =>
+        host.includes('amazon.jobs') ||
+        host.includes('atoz.amazon.work') ||
+        host.includes('hiring.amazon.'),
+      isModalScoped: false,
+      minInputsForForm: 1,
+      requiresTypeaheadClick: true,
+      supportsListboxButtons: true,
+      formRootSelectors: 'form, main, [role="main"]',
+      nextButtonSelectors:
+        'button[data-test-id*="continue" i], button[data-testid*="continue" i]',
+      submitButtonSelectors:
+        'button[data-test-id*="submit" i], button[data-testid*="submit" i]',
+      errorSelectors: '[role="alert"], [class*="error" i]',
+      googleSsoSelectors: 'button[data-provider*="google" i], a[href*="google" i]',
     },
     {
       id: 'enterprise_and_generic',
