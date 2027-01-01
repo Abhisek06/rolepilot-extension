@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.9
-if (!window.__ROLEPILOT_CONTENT_V239__) {
-  const CONTENT_SCRIPT_VER = '2.3.9';
-  window.__ROLEPILOT_CONTENT_V239__ = true;
+// Companion Content Script v2.3.10
+if (!window.__ROLEPILOT_CONTENT_V2310__) {
+  const CONTENT_SCRIPT_VER = '2.3.10';
+  window.__ROLEPILOT_CONTENT_V2310__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -4821,6 +4821,72 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
   // ============================================================================
   // 5. Form Filling (Deterministic + All Radio/Consent/Combobox + Gemini PDF Resolver)
   // ============================================================================
+  function inferIndianStateFromCity(rawCity = '') {
+    const c = String(rawCity || '').toLowerCase();
+    if (!c) return '';
+    const table = [
+      [/bengaluru|bangalore|mysuru|mysore|mangalore|mangaluru/, 'Karnataka'],
+      [/hyderabad|secunderabad|warangal/, 'Telangana'],
+      [/pune|mumbai|bombay|nagpur|thane|navi mumbai|nashik/, 'Maharashtra'],
+      [/chennai|madras|coimbatore|madurai/, 'Tamil Nadu'],
+      [/gurugram|gurgaon|faridabad|panchkula/, 'Haryana'],
+      [/noida|ghaziabad|lucknow|kanpur|greater noida/, 'Uttar Pradesh'],
+      [/new delhi|\bdelhi\b/, 'Delhi'],
+      [/kolkata|calcutta/, 'West Bengal'],
+      [/ahmedabad|gandhinagar|surat|vadodara/, 'Gujarat'],
+      [/jaipur|udaipur|jodhpur/, 'Rajasthan'],
+      [/kochi|cochin|thiruvananthapuram|trivandrum|kozhikode/, 'Kerala'],
+      [/bhubaneswar|cuttack/, 'Odisha'],
+      [/indore|bhopal/, 'Madhya Pradesh'],
+      [/chandigarh/, 'Chandigarh'],
+      [/visakhapatnam|vizag|vijayawada/, 'Andhra Pradesh'],
+      [/patna/, 'Bihar'],
+    ];
+    for (const [re, state] of table) {
+      if (re.test(c)) return state;
+    }
+    return '';
+  }
+
+  function detectEmployerApplicationCap() {
+    const capRe =
+      /(reached\s+the\s+maximum\s+number\s+of\s+(job\s+)?applications|limit\s+of\s+\d+\s+active\s+(job\s+)?applications|maximum\s+(number\s+of\s+)?active\s+applications|application\s+limit\s+(has\s+been\s+)?reached|you\s+can\s+only\s+have\s+\d+\s+active\s+applications)/i;
+    const probes = [];
+    for (const d of Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')).slice(0, 6)) {
+      if (isElementVisible(d)) probes.push(d.innerText || d.textContent || '');
+    }
+    probes.push((document.body?.innerText || '').slice(0, 6000));
+    for (const raw of probes) {
+      const text = String(raw || '').replace(/\s+/g, ' ').trim();
+      const m = text.match(capRe);
+      if (m) {
+        const start = Math.max(0, m.index - 60);
+        const host = window.location.hostname.toLowerCase().replace(/^www\./, '');
+        const hostParts = host.split('.');
+        const token =
+          /amazon/.test(host) ? 'amazon' : (hostParts.length >= 2 ? hostParts[hostParts.length - 2] : host);
+        return { message: text.slice(start, start + 220), token };
+      }
+    }
+    return null;
+  }
+
+  function buildEmployerCapResult(cap) {
+    const note = `Skipped (employer application limit reached — withdraw older applications on this portal): ${cap.message}`.slice(0, 500);
+    try {
+      recordFlightEvent('phase_b', 'employer_application_cap', { token: cap.token });
+    } catch {
+      // ignore
+    }
+    showBanner(note, 'amber');
+    return {
+      status: 'skipped_portal_limit',
+      notes: note,
+      closeTab: true,
+      capEmployerToken: cap.token,
+    };
+  }
+
   function extractCurrentLocationFromResumeClient(profile) {
     const cityRegex =
       /\b(Bengaluru|Bangalore|Hyderabad|Pune|Mumbai|Gurugram|Gurgaon|Noida|New\s+Delhi|Delhi\s+NCR|Delhi|Chennai|Kolkata|Ahmedabad|Kochi|Cochin|Jaipur|Indore|Chandigarh|Coimbatore|Thiruvananthapuram|Bhubaneswar|Mysuru|Mysore|Nagpur|Vadodara|Surat|Lucknow|San\s+Francisco|New\s+York|Seattle|Austin|Boston|Chicago|Los\s+Angeles|London|Singapore|Dubai|Toronto|Vancouver|Berlin|Amsterdam|Dublin|Sydney|Melbourne)\b/i;
@@ -9165,6 +9231,9 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
       };
     }
 
+    const capHit = detectEmployerApplicationCap();
+    if (capHit) return buildEmployerCapResult(capHit);
+
     const lateLogin = detectPortalLoginGate(document);
     if (lateLogin.isLoginGate) {
       const ssoLate = await attemptAutomaticGoogleSsoLogin(application);
@@ -9231,6 +9300,9 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         closeTab: false,
       };
     }
+
+    const capAtEnd = detectEmployerApplicationCap();
+    if (capAtEnd) return buildEmployerCapResult(capAtEnd);
 
     recordFlightEvent('phase_b', 'no_submit_button_found', {
       totalFilled,
@@ -9414,7 +9486,12 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
     }
   }
 
-  function scrapeJobListFromPage() {
+  function scrapeJobListFromPage(scrapeOpts = {}) {
+    const maxOutJobs = Math.max(10, Math.min(80, Number(scrapeOpts.maxOut || 26)));
+    const maxCollectJobs = Math.max(45, maxOutJobs + 20);
+    const targetRoleHints = Array.isArray(scrapeOpts.targetRoles)
+      ? scrapeOpts.targetRoles.map((r) => String(r || '').trim()).filter((r) => r.length >= 3).slice(0, 12)
+      : [];
     const host = window.location.hostname.toLowerCase();
     const portal = detectPortalLabel();
     const collected = [];
@@ -9574,7 +9651,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         '.srp-jobtuple-wrapper, .cust-job-tuple, article.jobTuple, [data-job-id]'
       );
       for (const card of cards) {
-        if (collected.length >= 45) break;
+        if (collected.length >= maxCollectJobs) break;
         const titleLink =
           card.querySelector('a.title[href]') ||
           card.querySelector('a[href*="job-listings"]');
@@ -9609,7 +9686,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         );
       }
       if (collected.length > 0) {
-        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
+        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(maxOutJobs) };
       }
     }
 
@@ -9618,7 +9695,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         '.job-card-container, .jobs-search-results__list-item, li[data-occludable-job-id]'
       );
       for (const card of liCards) {
-        if (collected.length >= 45) break;
+        if (collected.length >= maxCollectJobs) break;
         const link = card.querySelector('a[href*="/jobs/view/"]');
         if (!link) continue;
         const comp = card.querySelector(
@@ -9645,67 +9722,146 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         return {
           portal: 'LinkedIn Jobs',
           pageUrl: window.location.href,
-          jobs: finalizeFreshSortedJobs(26),
+          jobs: finalizeFreshSortedJobs(maxOutJobs),
         };
       }
 
-      const postCards = document.querySelectorAll(
-        'div[data-urn*="urn:li:activity:"], .feed-shared-update-v2, .reusable-search__result-container'
+      // LinkedIn hiring posts (content search / feed). Robust to old (data-urn) and new (data-view-name / role=article) DOMs.
+      const rawPostNodes = Array.from(
+        document.querySelectorAll(
+          [
+            'div[data-urn*="urn:li:activity:"]',
+            'div[data-id*="urn:li:activity:"]',
+            'div[data-chameleon-result-urn*="activity"]',
+            '.feed-shared-update-v2',
+            '[data-view-name="feed-full-update"]',
+            '[data-view-name="search-entity-result-content-post"]',
+            '.reusable-search__result-container',
+            'li.artdeco-card',
+            'div[role="article"]',
+          ].join(', ')
+        )
       );
+      const rawPostSet = new Set(rawPostNodes);
+      // Keep only the OUTERMOST post container so nested wrappers don't double count
+      const postCards = rawPostNodes.filter((node) => {
+        let p = node.parentElement;
+        while (p) {
+          if (rawPostSet.has(p)) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
+      const deobfuscateEmails = (txt = '') =>
+        String(txt)
+          .replace(/\s*[\[\(\{]\s*at\s*[\]\)\}]\s*/gi, '@')
+          .replace(/\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*/gi, '.')
+          .replace(/([a-z0-9._%+-]+)\s+at\s+([a-z0-9-]+)\s+dot\s+([a-z]{2,})/gi, '$1@$2.$3');
+      const emailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+      const junkEmailRe = /(noreply|no-reply|example\.com|privacy@|support@linkedin|\.png$|\.jpg$)/i;
+      const hiringIntentRe =
+        /\b(hiring|we'?re\s+hiring|is\s+hiring|looking\s+for|opening|openings|vacanc(y|ies)|join\s+(our|my)\s+team|send\s+(your\s+)?(resume|cv)|share\s+(your\s+)?(resume|cv|profile)|drop\s+(your\s+)?(resume|cv)|apply\s+(now|here)|referr?al|immediate\s+joiner|notice\s+period)\b/i;
+      const techRoleRe =
+        /\b((Senior|Sr\.?|Staff|Lead|Principal|Junior|Associate)\s+)?(Software|Backend|Back[\s-]?end|Frontend|Front[\s-]?end|Full[\s-]*Stack|Platform|ML|AI|Machine\s+Learning|Data|DevOps|Cloud|Java|Python|Node(\.js)?|Golang|Go|React|SRE|Site\s+Reliability|Infrastructure|Android|iOS|Mobile|QA|SDET|Product)\s*(Engineer|Developer|Architect|Scientist|SDE(\s*[-\s]?(I{1,3}|[123]))?)\b/i;
       for (const post of postCards) {
-        if (collected.length >= 36) break;
-        const text = (post.innerText || '').replace(/\s+/g, ' ').trim();
-        if (text.length < 40) continue;
-        const emailMatch = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+        if (collected.length >= maxCollectJobs) break;
+        const rawText = (post.innerText || '').replace(/\s+/g, ' ').trim();
+        if (rawText.length < 40) continue;
+        const text = deobfuscateEmails(rawText);
+        const mailtoEmails = Array.from(post.querySelectorAll('a[href^="mailto:"]'))
+          .map((a) => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())
+          .filter(Boolean);
+        const foundEmails = [...mailtoEmails, ...(text.match(emailRe) || [])]
+          .map((e) => e.replace(/[.,;:)]+$/, '').toLowerCase())
+          .filter((e) => !junkEmailRe.test(e));
+        const recruiterEmail = foundEmails[0] || '';
+        if (!recruiterEmail && !hiringIntentRe.test(text)) continue;
+        const jobViewLink = post.querySelector('a[href*="/jobs/view/"]');
+        // Only actionable posts: a recruiter email (email outreach) or a linked LinkedIn job (form apply)
+        if (!recruiterEmail && !jobViewLink) continue;
+
         const jobLink = post.querySelector(
-          'a[href*="/jobs/view/"], a[href*="/posts/"], a[href*="activity-"]'
+          'a[href*="/jobs/view/"], a[href*="/feed/update/"], a[href*="/posts/"], a[href*="activity-"], a[href*="urn:li:activity"]'
         );
         const urn =
           post.getAttribute('data-urn') ||
+          post.getAttribute('data-id') ||
+          post.getAttribute('data-chameleon-result-urn') ||
           post.querySelector('[data-urn*="activity:"]')?.getAttribute('data-urn') ||
+          post.querySelector('[data-id*="activity:"]')?.getAttribute('data-id') ||
+          (jobLink?.href || '').match(/urn:li:activity:\d+/)?.[0] ||
           '';
-        const urnId = urn.match(/activity:(\d+)/)?.[1] || '';
-        if (!emailMatch && !/\b(hiring|looking for|opening|engineer|developer|sde)\b/i.test(text)) {
-          continue;
-        }
+        const urnId =
+          urn.match(/activity:(\d+)/)?.[1] || (jobLink?.href || '').match(/activity[-:](\d{16,20})/)?.[1] || '';
+
         const authorEl = post.querySelector(
-          '.update-components-actor__title, .update-components-actor__name'
+          '.update-components-actor__title, .update-components-actor__name, .update-components-actor__single-line-truncate, .entity-result__title-text, [data-view-name="feed-actor-name"], a[href*="/in/"] span[aria-hidden="true"], a[href*="/company/"] span[aria-hidden="true"]'
         );
-        const authorName = (authorEl?.innerText?.split('\n')[0] || 'LinkedIn Hiring Post').trim();
-        const roleGuess =
-          text.match(
-            /\b(Senior|Staff|Lead|Principal)?\s*(Software|Backend|Frontend|Full[\s-]*Stack|Platform|ML|AI|Data|DevOps|Cloud)\s*(Engineer|Developer|Architect|SDE[\s-]*[123I]*)\b/i
-          )?.[0] || 'Software Engineer (Hiring Post)';
-        const postSlug = `${authorName}-${emailMatch?.[0] || text.slice(0, 64)}`
+        const authorName = (authorEl?.innerText || authorEl?.textContent || '')
+          .split('\n')[0]
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 90);
+        const actorDescEl = post.querySelector(
+          '.update-components-actor__description, .update-components-actor__subtitle, .entity-result__primary-subtitle'
+        );
+        const actorDesc = (actorDescEl?.innerText || '').replace(/\s+/g, ' ').trim();
+
+        // Employer: "X is hiring", "hiring at X", "@X", or author headline "Recruiter at X"
+        const employerGuess = (
+          text.match(/\b([A-Z][A-Za-z0-9&.\-]{1,30}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,30}){0,2})\s+is\s+hiring\b/)?.[1] ||
+          text.match(/\b(?:hiring|openings?|opportunit(?:y|ies)|join\s+us)\s+(?:at|@)\s+([A-Z][A-Za-z0-9&.\-]{1,30}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,30}){0,2})/)?.[1] ||
+          actorDesc.match(/\b(?:at|@)\s+([A-Z][A-Za-z0-9&.\-]{1,30}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,30}){0,2})/)?.[1] ||
+          (recruiterEmail && !/@(gmail|yahoo|outlook|hotmail|icloud|proton)\./i.test(recruiterEmail)
+            ? recruiterEmail.split('@')[1].split('.')[0].replace(/^./, (c) => c.toUpperCase())
+            : '') ||
+          ''
+        )
+          .trim()
+          .split(/\s+/)
+          .filter((w, i, arr) => i === 0 || w.toLowerCase() !== arr[i - 1].toLowerCase())
+          .join(' ');
+
+        // Role: prefer a saved target title mentioned in the post, then a tech-role regex
+        const lowerText = text.toLowerCase();
+        const targetHit = targetRoleHints.find((r) => lowerText.includes(r.toLowerCase()));
+        const regexRole = text.match(techRoleRe)?.[0]?.replace(/\s+/g, ' ').trim() || '';
+        const roleGuess = (targetHit || regexRole || 'Software Engineer').slice(0, 120);
+
+        const postSlug = `${authorName || 'post'}-${recruiterEmail || text.slice(0, 80)}`
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-+|-+$/g, '')
-          .slice(0, 72);
+          .slice(0, 90);
         const postUrl =
+          (!recruiterEmail && jobViewLink?.href ? jobViewLink.href : '') ||
+          (jobLink?.href && !/\/jobs\/view\//.test(jobLink.href) ? jobLink.href : '') ||
+          (urnId ? `https://www.linkedin.com/feed/update/urn:li:activity:${urnId}/` : '') ||
           jobLink?.href ||
-          (urnId
-            ? `https://www.linkedin.com/feed/update/urn:li:activity:${urnId}/`
-            : `https://www.linkedin.com/search/results/content/?postKey=${encodeURIComponent(postSlug)}`);
+          `https://www.linkedin.com/search/results/content/?postKey=${encodeURIComponent(postSlug)}`;
+
+        // Use a per-post company label so distinct posts never collapse into one via company|role dedupe
+        const companyLabel = employerGuess || authorName || `LinkedIn Post ${urnId ? urnId.slice(-6) : postSlug.slice(0, 18)}`;
         pushUniqueJob(
           {
             roleTitle: roleGuess,
-            company: authorName,
+            company: companyLabel,
             location: '',
             listedComp: '',
             jobUrl: postUrl,
-            recruiterEmail: emailMatch?.[0] || '',
+            recruiterEmail,
             sourcePortal: 'LinkedIn Post',
-            description: text.slice(0, 1100),
+            description: `${authorName ? `Posted by ${authorName}${actorDesc ? ` (${actorDesc.slice(0, 120)})` : ''}. ` : ''}${text}`.slice(0, 1400),
           },
           post,
-          jobLink
+          null
         );
       }
       if (collected.length > 0) {
         return {
           portal: 'LinkedIn Post',
           pageUrl: window.location.href,
-          jobs: finalizeFreshSortedJobs(22),
+          jobs: finalizeFreshSortedJobs(maxOutJobs),
         };
       }
     }
@@ -9715,7 +9871,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         '.job_seen_beacon, [data-jk], .resultContent, .tapItem'
       );
       for (const card of indeedCards) {
-        if (collected.length >= 45) break;
+        if (collected.length >= maxCollectJobs) break;
         const titleLink =
           card.querySelector('h2.jobTitle a[href], a.jcs-JobTitle[href], a[data-jk][href]') ||
           (card.matches?.('a[data-jk][href], a.jcs-JobTitle[href]') ? card : null) ||
@@ -9743,7 +9899,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         );
       }
       if (collected.length > 0) {
-        return { portal: 'Indeed', pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
+        return { portal: 'Indeed', pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(maxOutJobs) };
       }
     }
 
@@ -9752,7 +9908,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         '.employer-row, .opportunity-box, [ng-repeat*="opp"], .job-card'
       );
       for (const card of ihCards) {
-        if (collected.length >= 45) break;
+        if (collected.length >= maxCollectJobs) break;
         const link =
           card.querySelector('a[href*="/job-"], a[href*="/candidate/opportunities"]') ||
           card.querySelector('a[href]');
@@ -9790,7 +9946,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         return {
           portal: 'Instahyre',
           pageUrl: window.location.href,
-          jobs: finalizeFreshSortedJobs(26),
+          jobs: finalizeFreshSortedJobs(maxOutJobs),
         };
       }
     }
@@ -9798,7 +9954,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
     if (host.includes('myworkdayjobs.com')) {
       const wdLinks = document.querySelectorAll('a[data-automation-id="jobTitle"][href]');
       for (const link of wdLinks) {
-        if (collected.length >= 45) break;
+        if (collected.length >= maxCollectJobs) break;
         const card = link.closest('li') || link.parentElement;
         const loc = card?.querySelector('[data-automation-id="locations"]');
         pushUniqueJob(
@@ -9815,7 +9971,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         );
       }
       if (collected.length > 0) {
-        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(26) };
+        return { portal, pageUrl: window.location.href, jobs: finalizeFreshSortedJobs(maxOutJobs) };
       }
     }
 
@@ -9824,7 +9980,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
       /^(home|about|about us|sign in|log in|login|register|privacy|terms|cookie|contact|blog|press|investors|saved jobs|job alerts|benefits|culture|teams|locations|skip to|learn more|read more|apply now|view all)$/i;
 
     for (const a of anchors) {
-      if (collected.length >= 45) break;
+      if (collected.length >= maxCollectJobs) break;
       const href = a.getAttribute('href') || '';
       if (!href || /^(mailto:|tel:|javascript:|#)/i.test(href)) continue;
 
@@ -9883,7 +10039,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
       }
     }
 
-    const jobs = finalizeFreshSortedJobs(26);
+    const jobs = finalizeFreshSortedJobs(maxOutJobs);
     const loginRequired =
       jobs.length === 0 &&
       (/\b(login|signin|sign-in|authwall|uas\/login|checkpoint)\b/i.test(
@@ -9900,6 +10056,169 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
       loginRequired,
       captchaBlocked,
       portalErrorPage,
+    };
+  }
+
+  // Bounded human-paced deep scroll: scrolls the page AND any inner scrollable job-list pane (LinkedIn Jobs left rail),
+  // expands "…more" on hiring posts, clicks "Show more results"/"Load more" buttons, and merges cards across steps
+  // (LinkedIn virtualizes long lists). Stops early once 2 consecutive steps add no new cards.
+  function expandTruncatedPostTexts(limit = 25) {
+    let clicked = 0;
+    const toggles = Array.from(
+      document.querySelectorAll(
+        'button.feed-shared-inline-show-more-text__see-more-less-toggle, button.see-more, .feed-shared-inline-show-more-text button, button[aria-label*="see more" i], button[aria-label*="more text" i]'
+      )
+    );
+    for (const btn of toggles) {
+      if (clicked >= limit) break;
+      if (!isElementVisible(btn)) continue;
+      const t = (btn.innerText || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (/less/.test(t) && !/more/.test(t)) continue;
+      if (btn.getAttribute('aria-expanded') === 'true') continue;
+      try {
+        btn.click();
+        clicked += 1;
+      } catch {
+        // ignore
+      }
+    }
+    return clicked;
+  }
+
+  function clickLoadMoreResultsButton() {
+    const re = /^(show\s+more\s+results|see\s+more\s+results|load\s+more(\s+jobs|\s+results)?|show\s+more\s+jobs|see\s+more\s+jobs|view\s+more\s+jobs|more\s+jobs)$/i;
+    const candidates = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]')).slice(0, 400);
+    for (const el of candidates) {
+      if (!isElementVisible(el) || el.disabled) continue;
+      const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t && t.length <= 40 && re.test(t)) {
+        try {
+          el.click();
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  function findScrollableJobPanes() {
+    const panes = [];
+    const preferred = document.querySelectorAll(
+      '.jobs-search-results-list, .scaffold-layout__list, .scaffold-layout__list > div, [class*="jobs-search-results"], #mosaic-jobResults, .srp-jobtuple-list, [class*="results-list"]'
+    );
+    const consider = [...preferred, ...Array.from(document.querySelectorAll('main div, section div, aside div')).slice(0, 600)];
+    const seen = new Set();
+    for (const el of consider) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.clientHeight < 250 || el.scrollHeight <= el.clientHeight + 200) continue;
+      let oy = '';
+      try {
+        oy = window.getComputedStyle(el).overflowY;
+      } catch {
+        continue;
+      }
+      if (oy !== 'auto' && oy !== 'scroll') continue;
+      if (el.querySelectorAll('a[href]').length < 4) continue;
+      panes.push(el);
+      if (panes.length >= 3) break;
+    }
+    return panes;
+  }
+
+  async function deepScrollAndScrapeJobList(opts = {}) {
+    const maxSteps = Math.max(1, Math.min(10, Number(opts.maxScrollSteps || 5)));
+    const maxOut = Math.max(10, Math.min(80, Number(opts.maxOut || 40)));
+    const scrapeOpts = { maxOut: 80, targetRoles: opts.targetRoles || [] };
+    const merged = new Map();
+    let lastResult = null;
+    let idleSteps = 0;
+    let stepsRun = 0;
+    let loadMoreClicks = 0;
+
+    const mergeJobs = (res) => {
+      let added = 0;
+      for (const job of res?.jobs || []) {
+        const key = String(job.jobUrl || '').split('#')[0].toLowerCase().replace(/\/+$/, '');
+        if (!key) continue;
+        const prev = merged.get(key);
+        if (!prev) {
+          merged.set(key, job);
+          added += 1;
+        } else if ((job.description || '').length > (prev.description || '').length || (!prev.recruiterEmail && job.recruiterEmail)) {
+          merged.set(key, { ...prev, ...job });
+        }
+      }
+      return added;
+    };
+
+    expandTruncatedPostTexts(25);
+    await sleep(350);
+    lastResult = scrapeJobListFromPage(scrapeOpts);
+    mergeJobs(lastResult);
+    if (lastResult?.loginRequired || lastResult?.captchaBlocked || lastResult?.portalErrorPage) {
+      return { ...lastResult, scrollSteps: 0 };
+    }
+
+    for (let step = 0; step < maxSteps; step += 1) {
+      stepsRun += 1;
+      const panes = findScrollableJobPanes();
+      const subSteps = 2 + Math.floor(Math.random() * 2);
+      for (let k = 0; k < subSteps; k += 1) {
+        const dy = Math.round(window.innerHeight * (0.38 + Math.random() * 0.22));
+        try {
+          window.scrollBy({ top: dy, behavior: 'smooth' });
+        } catch {
+          window.scrollBy(0, dy);
+        }
+        for (const pane of panes) {
+          try {
+            pane.scrollBy({ top: Math.round(pane.clientHeight * 0.45), behavior: 'smooth' });
+          } catch {
+            pane.scrollTop += Math.round(pane.clientHeight * 0.45);
+          }
+        }
+        await sleep(260 + Math.floor(Math.random() * 260));
+      }
+      await sleep(900 + Math.floor(Math.random() * 900));
+
+      const atBottom =
+        window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 40 &&
+        panes.every((pane) => pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40);
+      if (atBottom && loadMoreClicks < 3 && clickLoadMoreResultsButton()) {
+        loadMoreClicks += 1;
+        await sleep(1500 + Math.floor(Math.random() * 900));
+      }
+
+      expandTruncatedPostTexts(25);
+      await sleep(300);
+      const res = scrapeJobListFromPage(scrapeOpts);
+      if (res?.jobs?.length) lastResult = res;
+      const added = mergeJobs(res);
+      idleSteps = added === 0 ? idleSteps + 1 : 0;
+      if (idleSteps >= 2 || merged.size >= maxOut + 20) break;
+    }
+
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      // ignore
+    }
+
+    const jobs = Array.from(merged.values())
+      .sort((a, b) => (b.postedAtMs || 0) - (a.postedAtMs || 0))
+      .slice(0, maxOut);
+    return {
+      ...(lastResult || {}),
+      portal: lastResult?.portal || detectPortalLabel(),
+      pageUrl: window.location.href,
+      jobs,
+      loginRequired: jobs.length === 0 && Boolean(lastResult?.loginRequired),
+      captchaBlocked: jobs.length === 0 && Boolean(lastResult?.captchaBlocked),
+      portalErrorPage: jobs.length === 0 && Boolean(lastResult?.portalErrorPage),
+      scrollSteps: stepsRun,
     };
   }
 
@@ -10109,6 +10428,23 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
         sendResponse(scrapedList);
       };
 
+      if (msg.deepScroll) {
+        (async () => {
+          try {
+            const res = await deepScrollAndScrapeJobList({
+              maxScrollSteps: msg.maxScrollSteps,
+              maxOut: msg.maxOut,
+              targetRoles: msg.targetRoles,
+            });
+            sendResponse(res);
+          } catch (err) {
+            const fallback = scrapeJobListFromPage({ maxOut: msg.maxOut, targetRoles: msg.targetRoles });
+            sendResponse({ ...fallback, deepScrollError: String(err).slice(0, 200) });
+          }
+        })();
+        return true;
+      }
+
       if (msg.autoScroll) {
         try {
           window.scrollTo(0, 750);
@@ -10157,6 +10493,7 @@ if (!window.__ROLEPILOT_CONTENT_V239__) {
               notes: res.notes || '',
               missingQuestions: res.missingQuestions || null,
               closeTab: Boolean(res.closeTab),
+              capEmployerToken: res.capEmployerToken || '',
               skipServerUpdate: Boolean(
                 res.skipServerUpdate || res.status === 'email_draft_ready'
               ),

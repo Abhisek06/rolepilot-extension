@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.9';
+const EXTENSION_VERSION = '2.3.10';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -814,10 +814,28 @@ function refreshWorkerWatchdog(worker) {
 
 async function finishWorkerAndAdvance(
   worker,
-  { status, notes = '', missingQuestions = null, closeTab = false, skipServerUpdate = false }
+  {
+    status,
+    notes = '',
+    missingQuestions = null,
+    closeTab = false,
+    skipServerUpdate = false,
+    capEmployerToken = '',
+  }
 ) {
   if (!worker || worker.settled) return;
   worker.settled = true;
+
+  if (capEmployerToken && status === 'skipped_portal_limit') {
+    try {
+      const st = await chrome.storage.local.get(['cappedEmployers']);
+      const map = st.cappedEmployers && typeof st.cappedEmployers === 'object' ? st.cappedEmployers : {};
+      map[String(capEmployerToken).toLowerCase().slice(0, 40)] = Date.now() + 3 * 86400000;
+      await chrome.storage.local.set({ cappedEmployers: map });
+    } catch {
+      // ignore
+    }
+  }
 
   if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
   if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
@@ -1219,6 +1237,17 @@ async function fillParallelPortalLanes() {
       ? state.dailyApplyLedger
       : { dateKey: todayKey, portalCounts: {}, companyCounts: {} };
   const attemptCounts = state.jobAttemptCounts || {};
+  let activeCappedTokens = [];
+  try {
+    const capSt = await chrome.storage.local.get(['cappedEmployers']);
+    const capMap = capSt.cappedEmployers && typeof capSt.cappedEmployers === 'object' ? capSt.cappedEmployers : {};
+    const nowMs = Date.now();
+    activeCappedTokens = Object.entries(capMap)
+      .filter(([tok, until]) => tok && tok.length >= 3 && Number(until) > nowMs)
+      .map(([tok]) => tok);
+  } catch {
+    activeCappedTokens = [];
+  }
 
   const SIX_HOURS_MS = 6 * 3600 * 1000;
   const rawCandidates = (state.queue || [])
@@ -1881,6 +1910,7 @@ function buildAutoScanPortalList(profile) {
   const linkedInRemoteParam = onlyRemote ? '&f_WT=2' : '';
 
   const portals = [];
+  const postPortals = [];
 
   // 1. Dedicated per-role searches for up to the first 4 saved job titles so each title gets full page-1 depth on Naukri & LinkedIn Jobs
   const dedicatedRoles = allRoles.slice(0, 4);
@@ -1941,17 +1971,24 @@ function buildAutoScanPortalList(profile) {
   }
 
   // 3. LinkedIn Hiring Posts across all saved titles (sorted by Latest date_posted + Past 1 Week!)
+  //    Two passes per title chunk: (a) general "hiring" posts, (b) posts asking candidates to email/share a resume
+  //    (main source of recruiter emails for Outreach). These always run FIRST in the LinkedIn lane.
+  const postLocationTerm = onlyRemote ? 'remote' : primaryCity;
   for (let i = 0; i < allRoles.length; i += 5) {
     const chunk = allRoles.slice(i, i + 5);
     const orExpr =
       chunk.length > 1 ? `(${chunk.map((r) => `"${r}"`).join(' OR ')})` : `"${chunk[0]}"`;
-    portals.push({
-      label:
-        allRoles.length > 1
-          ? `LinkedIn Hiring Posts (${chunk.join(' / ')})`
-          : 'LinkedIn Hiring Posts',
+    const chunkLabel = allRoles.length > 1 ? ` (${chunk.join(' / ')})` : '';
+    postPortals.push({
+      label: `LinkedIn Hiring Posts${chunkLabel}`,
       url: `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(
-        `"hiring" ${orExpr} "${onlyRemote ? 'remote' : primaryCity}"`
+        `"hiring" ${orExpr} "${postLocationTerm}"`
+      )}&sortBy=%22date_posted%22&datePosted=%22past-week%22&origin=GLOBAL_SEARCH_HEADER`,
+    });
+    postPortals.push({
+      label: `LinkedIn Email Posts${chunkLabel}`,
+      url: `https://www.linkedin.com/search/results/content/?keywords=${encodeURIComponent(
+        `${orExpr} ("send your resume" OR "share your resume" OR "share your CV" OR "drop your resume" OR "email your resume" OR "mail your CV")`
       )}&sortBy=%22date_posted%22&datePosted=%22past-week%22&origin=GLOBAL_SEARCH_HEADER`,
     });
   }
@@ -2009,7 +2046,46 @@ function buildAutoScanPortalList(profile) {
     }
   }
 
-  return portals;
+  // LinkedIn posts lead the list so the LinkedIn lane always scans them first (consistent every run)
+  return [...postPortals, ...portals];
+}
+
+// Per-portal depth plan: how many result pages to walk and how far to scroll each page
+function deriveScanPagePlan(rawUrl = '') {
+  const u = String(rawUrl || '').toLowerCase();
+  if (u.includes('linkedin.com/search/results/content')) return { maxPages: 1, scrollSteps: 8, maxOut: 45 };
+  if (u.includes('linkedin.com/jobs/search')) return { maxPages: 2, scrollSteps: 6, maxOut: 30 };
+  if (u.includes('naukri.com')) return { maxPages: 2, scrollSteps: 3, maxOut: 25 };
+  if (u.includes('indeed.com')) return { maxPages: 2, scrollSteps: 3, maxOut: 20 };
+  if (u.includes('instahyre.com')) return { maxPages: 1, scrollSteps: 6, maxOut: 30 };
+  return { maxPages: 1, scrollSteps: 4, maxOut: 30 };
+}
+
+// Next-page URL for portals with URL-based pagination (LinkedIn Jobs &start=, Naukri -N path suffix, Indeed &start=)
+function buildPaginatedScanUrl(rawUrl = '', pageIdx = 1) {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    if (h.includes('linkedin.com') && u.pathname.startsWith('/jobs/search')) {
+      u.searchParams.set('start', String(25 * pageIdx));
+      return u.toString();
+    }
+    if (h.includes('indeed.com') && u.pathname.startsWith('/jobs')) {
+      u.searchParams.set('start', String(10 * pageIdx));
+      return u.toString();
+    }
+    if (h.includes('naukri.com')) {
+      const segs = u.pathname.split('/').filter(Boolean);
+      if (segs.length === 0) return null;
+      const last = segs[segs.length - 1].replace(/-\d+$/, '');
+      segs[segs.length - 1] = `${last}-${pageIdx + 1}`;
+      u.pathname = `/${segs.join('/')}`;
+      return u.toString();
+    }
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 function deriveScanDomainBucket(rawUrl = '') {
@@ -2187,6 +2263,78 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
     }
   };
 
+  const scanTargetRoles = normalizeAutoScanRoles(synced.profile?.targetRoles, 10);
+  const runSeenJobKeys = new Set();
+  let totalPagesScanned = 0;
+
+  const enqueueScrapedJobs = (target, scrapedList, pageIdx) => {
+    const jobs = Array.isArray(scrapedList?.jobs) ? scrapedList.jobs : [];
+    const fresh = [];
+    for (const job of jobs) {
+      const key = String(job?.jobUrl || '').split('#')[0].toLowerCase().replace(/\/+$/, '');
+      if (!key || runSeenJobKeys.has(key)) continue;
+      runSeenJobKeys.add(key);
+      fresh.push(job);
+    }
+    if (fresh.length === 0) return 0;
+    totalScanned += fresh.length;
+    // Chunk so each server batch stays within its 30-listing Gemini filter window
+    for (let i = 0; i < fresh.length; i += 30) {
+      ingestQueue.push({
+        label: pageIdx > 0 ? `${target.label} (page ${pageIdx + 1})` : target.label,
+        portal: scrapedList.portal || target.label,
+        pageUrl: scrapedList.pageUrl || target.url,
+        jobs: fresh.slice(i, i + 30),
+      });
+    }
+    wakeAllIngestWorkers();
+    return fresh.length;
+  };
+
+  const loadAndDeepScrape = async (tabId, url, plan, isLinkedInSearch, alreadyNavigated = false) => {
+    if (!alreadyNavigated) {
+      await chrome.tabs.update(tabId, { url });
+    }
+    await waitForTabComplete(tabId, 11000);
+    if (autoScanCancelled) return null;
+    await sleep(randomBetween(2300, 3300));
+    if (autoScanCancelled) return null;
+
+    // LinkedIn sometimes bounces a search URL to /feed/ (session refresh / soft throttle): retry the search once
+    if (isLinkedInSearch) {
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (/linkedin\.com\/feed\/?(\?|$)/i.test(t?.url || '')) {
+          await sleep(randomBetween(2500, 4000));
+          await chrome.tabs.update(tabId, { url });
+          await waitForTabComplete(tabId, 11000);
+          await sleep(randomBetween(2300, 3300));
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    await ensureContentScriptReady(tabId);
+    try {
+      return await chrome.tabs.sendMessage(tabId, {
+        type: 'EXT_SCRAPE_JOB_LIST',
+        silent: true,
+        deepScroll: true,
+        maxScrollSteps: plan.scrollSteps,
+        maxOut: plan.maxOut,
+        targetRoles: scanTargetRoles,
+      });
+    } catch {
+      // Older content script fallback (single shallow scroll)
+      return await chrome.tabs.sendMessage(tabId, {
+        type: 'EXT_SCRAPE_JOB_LIST',
+        silent: true,
+        autoScroll: true,
+      });
+    }
+  };
+
   const runSingleDomainLane = async (lanePortals, laneIdx) => {
     if (laneIdx > 0) {
       await sleep(laneIdx * 380);
@@ -2194,6 +2342,8 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
     for (let j = 0; j < lanePortals.length; j += 1) {
       if (autoScanCancelled) break;
       const target = lanePortals[j];
+      const plan = deriveScanPagePlan(target.url);
+      const isLinkedInSearch = /linkedin\.com\/(search|jobs\/search)/i.test(target.url);
 
       let tab = null;
       try {
@@ -2209,54 +2359,89 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         }
         activeAutoScanTabIds.add(tab.id);
 
-        await setAutoScanState({
-          autoScanRunning: true,
-          autoScanError: false,
-          autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}, ${lanes.length} lanes): scanning ${target.label}...`,
-          autoScanProgress: {
-            current: completedPortals,
-            total: portals.length,
-            portal: target.label,
-            totalScanned,
-            totalQueued,
-          },
-        });
+        let targetNewJobs = 0;
+        let stopReason = '';
+        for (let pageIdx = 0; pageIdx < plan.maxPages; pageIdx += 1) {
+          if (autoScanCancelled) break;
+          const pageUrl = pageIdx === 0 ? target.url : buildPaginatedScanUrl(target.url, pageIdx);
+          if (!pageUrl) break;
 
-        await waitForTabComplete(tab.id, 10500);
-        if (autoScanCancelled) break;
-        await sleep(2600);
-        if (autoScanCancelled) break;
+          await setAutoScanState({
+            autoScanRunning: true,
+            autoScanError: false,
+            autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}, ${lanes.length} lanes): scanning ${target.label}${plan.maxPages > 1 ? ` — page ${pageIdx + 1}/${plan.maxPages}` : ''} (scrolling for more roles)...`,
+            autoScanProgress: {
+              current: completedPortals,
+              total: portals.length,
+              portal: target.label,
+              totalScanned,
+              totalQueued,
+            },
+          });
 
-        await ensureContentScriptReady(tab.id);
-        let scrapedList = await chrome.tabs.sendMessage(tab.id, {
-          type: 'EXT_SCRAPE_JOB_LIST',
-          silent: true,
-          autoScroll: true,
-        });
+          let scrapedList = await loadAndDeepScrape(
+            tab.id,
+            pageUrl,
+            plan,
+            isLinkedInSearch,
+            pageIdx === 0
+          );
+          if (autoScanCancelled) break;
 
-        if (
-          scrapedList?.portalErrorPage &&
-          target.url.includes('naukri.com') &&
-          !autoScanCancelled
-        ) {
-          try {
-            const fallbackUrl = new URL(target.url);
-            fallbackUrl.searchParams.delete('sort');
-            await chrome.tabs.update(tab.id, { url: fallbackUrl.toString() });
-            await waitForTabComplete(tab.id, 10500);
-            if (!autoScanCancelled) {
-              await sleep(2600);
-              await ensureContentScriptReady(tab.id);
-              scrapedList = await chrome.tabs.sendMessage(tab.id, {
-                type: 'EXT_SCRAPE_JOB_LIST',
-                silent: true,
-                autoScroll: true,
-              });
+          if (
+            pageIdx === 0 &&
+            scrapedList?.portalErrorPage &&
+            target.url.includes('naukri.com')
+          ) {
+            try {
+              const fallbackUrl = new URL(target.url);
+              fallbackUrl.searchParams.delete('sort');
+              scrapedList = await loadAndDeepScrape(tab.id, fallbackUrl.toString(), plan, false);
+            } catch {
+              // ignore fallback failure
             }
-          } catch {
-            // ignore fallback failure
+          }
+          totalPagesScanned += 1;
+
+          if (scrapedList?.loginRequired) {
+            skippedNotes.push(`${target.label} (sign in once in Chrome)`);
+            stopReason = 'login';
+            break;
+          }
+          if (scrapedList?.captchaBlocked) {
+            skippedNotes.push(`${target.label} (verification wall)`);
+            stopReason = 'captcha';
+            break;
+          }
+
+          const pageJobs = Array.isArray(scrapedList?.jobs) ? scrapedList.jobs : [];
+          const addedNow = enqueueScrapedJobs(target, scrapedList || {}, pageIdx);
+          targetNewJobs += addedNow;
+
+          await setAutoScanState({
+            autoScanRunning: true,
+            autoScanError: false,
+            autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}): +${addedNow} new roles from ${target.label}${plan.maxPages > 1 ? ` page ${pageIdx + 1}` : ''} (Gemini AI filtering in parallel)...`,
+            autoScanProgress: {
+              current: completedPortals,
+              total: portals.length,
+              portal: target.label,
+              totalScanned,
+              totalQueued,
+            },
+          });
+
+          // Stop paging once results run dry or mostly repeat what we've already seen
+          if (pageJobs.length < 5 || addedNow < 3) {
+            stopReason = 'exhausted';
+            break;
+          }
+          if (pageIdx < plan.maxPages - 1) {
+            await sleep(randomBetween(2600, 4300));
           }
         }
+        void targetNewJobs;
+        void stopReason;
 
         activeAutoScanTabIds.delete(tab.id);
         try {
@@ -2265,41 +2450,7 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
           // already closed
         }
         tab = null;
-
         completedPortals += 1;
-
-        if (scrapedList?.loginRequired) {
-          skippedNotes.push(`${target.label} (sign in once in Chrome)`);
-          continue;
-        }
-        if (scrapedList?.captchaBlocked) {
-          skippedNotes.push(`${target.label} (verification wall)`);
-          continue;
-        }
-        const jobs = Array.isArray(scrapedList?.jobs) ? scrapedList.jobs : [];
-        if (jobs.length === 0) continue;
-
-        totalScanned += jobs.length;
-        ingestQueue.push({
-          label: target.label,
-          portal: scrapedList.portal || target.label,
-          pageUrl: scrapedList.pageUrl || target.url,
-          jobs,
-        });
-        wakeAllIngestWorkers();
-
-        await setAutoScanState({
-          autoScanRunning: true,
-          autoScanError: false,
-          autoScanMessage: `Parallel Auto-Scan (${completedPortals}/${portals.length}): captured ${jobs.length} roles from ${target.label} (Gemini AI filtering in parallel)...`,
-          autoScanProgress: {
-            current: completedPortals,
-            total: portals.length,
-            portal: target.label,
-            totalScanned,
-            totalQueued,
-          },
-        });
       } catch {
         completedPortals += 1;
         if (tab?.id) {
@@ -2335,7 +2486,7 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
       uniqueSkipped.length > 0 ? ` • Skipped: ${uniqueSkipped.join(', ')}` : '';
     const finalMsg = autoScanCancelled
       ? `Parallel Auto-Scan stopped (${totalScanned} checked, +${totalQueued} queued).`
-      : `Parallel Auto-Scan complete! Checked ${totalScanned} listings across ${portals.length} portal searches (${lanes.length} parallel domain lanes) -> +${totalQueued} AI-verified matches added to queue.${skippedSuffix}`;
+      : `Parallel Auto-Scan complete! Checked ${totalScanned} unique listings across ${portals.length} portal searches (${totalPagesScanned} pages scrolled, ${lanes.length} parallel domain lanes) -> +${totalQueued} AI-verified matches added to queue.${skippedSuffix}`;
 
     await setAutoScanState({
       autoScanRunning: false,
@@ -2784,6 +2935,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             missingQuestions: msg.missingQuestions || null,
             closeTab: Boolean(msg.closeTab),
             skipServerUpdate: Boolean(msg.skipServerUpdate),
+            capEmployerToken: String(msg.capEmployerToken || ''),
           });
         } else if (msg.applicationId) {
           if (msg.skipServerUpdate) {
