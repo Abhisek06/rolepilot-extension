@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.14
-if (!window.__ROLEPILOT_CONTENT_V2314__) {
-  const CONTENT_SCRIPT_VER = '2.3.14';
-  window.__ROLEPILOT_CONTENT_V2314__ = true;
+// Companion Content Script v2.3.15
+if (!window.__ROLEPILOT_CONTENT_V2315__) {
+  const CONTENT_SCRIPT_VER = '2.3.15';
+  window.__ROLEPILOT_CONTENT_V2315__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -55,7 +55,41 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
   }
 
   function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    const waitMs = Math.max(0, Number(ms) || 0);
+    if (
+      waitMs >= 45 &&
+      typeof document !== 'undefined' &&
+      (document.hidden || window !== window.top) &&
+      typeof chrome !== 'undefined' &&
+      chrome.runtime?.sendMessage
+    ) {
+      return new Promise((resolve) => {
+        let doneFlag = false;
+        const done = () => {
+          if (!doneFlag) {
+            doneFlag = true;
+            resolve();
+          }
+        };
+        const safetyTimer = setTimeout(done, waitMs + 2500);
+        try {
+          chrome.runtime
+            .sendMessage({ type: 'CONTENT_UNTHROTTLED_SLEEP', ms: waitMs })
+            .then(() => {
+              clearTimeout(safetyTimer);
+              done();
+            })
+            .catch(() => {
+              clearTimeout(safetyTimer);
+              setTimeout(done, Math.min(waitMs, 200));
+            });
+        } catch {
+          clearTimeout(safetyTimer);
+          setTimeout(done, waitMs);
+        }
+      });
+    }
+    return new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 
   function humanPause(minMs, maxMs) {
@@ -1574,7 +1608,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
       cookieBannerDismissAttemptedUrl = urlKey;
       if (!btnToDismiss) return false;
 
-      if (window === window.top) {
+      if (true) {
         const r = btnToDismiss.getBoundingClientRect();
         const bx = Math.round(r.left + r.width / 2);
         const by = Math.round(r.top + r.height / 2);
@@ -1665,7 +1699,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
     }
     await new Promise((r) => setTimeout(r, 55));
 
-    if (window === window.top) {
+    if (true) {
       try {
         let probe = findUnobstructedClickPoint(el);
         if (!probe.point && probe.hitEl) {
@@ -1794,7 +1828,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
     }
 
     // Upgrade to Chrome Debugger CDP hardware text insertion (isTrusted: true) whenever forceCdp is requested or React/Angular wiped the synthetic assignment!
-    if (window === window.top && isElementVisible(el)) {
+    if (isElementVisible(el)) {
       try {
         el.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' });
         await new Promise((r) => setTimeout(r, 45));
@@ -2181,11 +2215,22 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
       return checked ? checked.text : '';
     }
     if (meta.kind === 'checkbox' && meta.el) {
+      const ynPair = findYesNoToggleButtonsForCheckbox(meta.el);
+      if (ynPair) {
+        return readYesNoToggleAnswer(ynPair, meta.el);
+      }
       const isChecked =
         meta.el.tagName === 'INPUT'
           ? Boolean(meta.el.checked)
           : meta.el.getAttribute('aria-checked') === 'true';
-      return isChecked ? 'true' : 'false';
+      if (isChecked) return 'true';
+      if (
+        meta.el.dataset?.rolepilotAnswered === 'false' &&
+        !isConsentOrAgreementQuestion(meta.label || '')
+      ) {
+        return 'answered_no';
+      }
+      return 'false';
     }
     if (meta.kind === 'listbox_button' && meta.el) {
       return getListboxButtonCurrentValue(meta.el);
@@ -2837,8 +2882,64 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
     return false;
   }
 
+  // Ashby renders binary questions ("Are you based in...?", "Will you require sponsorship?") as two <button>Yes</button>
+  // and <button>No</button> toggles paired with a hidden/backing <input type="checkbox">.
+  function findYesNoToggleButtonsForCheckbox(cbEl) {
+    if (!cbEl) return null;
+    let cur = cbEl.parentElement;
+    for (let depth = 0; cur && depth < 5; depth += 1, cur = cur.parentElement) {
+      if (cur.tagName === 'FORM' || cur === document.body) break;
+      if (cur.querySelectorAll('input[type="checkbox"]').length > 1) break;
+      const btns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter((b) =>
+        isElementVisible(b)
+      );
+      if (btns.length >= 2 && btns.length <= 4) {
+        const yesBtn = btns.find((b) => /^yes$/i.test((b.innerText || b.textContent || '').trim()));
+        const noBtn = btns.find((b) => /^no$/i.test((b.innerText || b.textContent || '').trim()));
+        if (yesBtn && noBtn) return { yesBtn, noBtn };
+      }
+    }
+    return null;
+  }
+
+  function isYesNoButtonSelected(btn) {
+    if (!btn) return false;
+    if (
+      btn.getAttribute('aria-pressed') === 'true' ||
+      btn.getAttribute('aria-checked') === 'true' ||
+      btn.getAttribute('data-selected') === 'true' ||
+      btn.getAttribute('data-state') === 'on' ||
+      btn.getAttribute('data-state') === 'checked'
+    ) {
+      return true;
+    }
+    const cls = String(btn.className || '');
+    return /(^|[\s_-])(active|selected|checked|is-active|is-selected)([\s_-]|$)/i.test(cls);
+  }
+
+  function readYesNoToggleAnswer(pair, cbEl) {
+    if (!pair) return '';
+    if (isYesNoButtonSelected(pair.yesBtn)) return 'true';
+    if (isYesNoButtonSelected(pair.noBtn)) return 'answered_no';
+    if (cbEl?.dataset?.rolepilotAnswered === 'true') return 'true';
+    if (cbEl?.dataset?.rolepilotAnswered === 'false') return 'answered_no';
+    if (cbEl?.tagName === 'INPUT' && cbEl.checked) return 'true';
+    return '';
+  }
+
   function setCheckboxControlState(cbEl, shouldCheck = true) {
     if (!cbEl) return false;
+    const ynPair = findYesNoToggleButtonsForCheckbox(cbEl);
+    if (ynPair) {
+      const targetBtn = shouldCheck ? ynPair.yesBtn : ynPair.noBtn;
+      if (!isYesNoButtonSelected(targetBtn)) {
+        dispatchHumanClick(targetBtn);
+      }
+      if (cbEl.dataset) cbEl.dataset.rolepilotAnswered = shouldCheck ? 'true' : 'false';
+      return true;
+    }
+
+    if (cbEl.dataset) cbEl.dataset.rolepilotAnswered = shouldCheck ? 'true' : 'false';
     const currentlyChecked =
       cbEl.tagName === 'INPUT'
         ? Boolean(cbEl.checked)
@@ -2862,6 +2963,23 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
 
     dispatchHumanClick(cbEl);
     return true;
+  }
+
+  async function applyCheckboxOrYesNoAnswer(cbEl, shouldCheck = true, labelHint = '') {
+    if (!cbEl) return false;
+    const ynPair = findYesNoToggleButtonsForCheckbox(cbEl);
+    if (ynPair) {
+      const targetBtn = shouldCheck ? ynPair.yesBtn : ynPair.noBtn;
+      if (!isYesNoButtonSelected(targetBtn)) {
+        await dispatchTrustedOrHumanClick(
+          targetBtn,
+          `yesno_${shouldCheck ? 'yes' : 'no'}:${String(labelHint || '').slice(0, 28)}`
+        );
+      }
+      if (cbEl.dataset) cbEl.dataset.rolepilotAnswered = shouldCheck ? 'true' : 'false';
+      return true;
+    }
+    return setCheckboxControlState(cbEl, shouldCheck);
   }
 
   function isSelectPlaceholderText(raw = '') {
@@ -3282,11 +3400,27 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
 
   function resolveComboboxClickTarget(comboEl) {
     if (!comboEl) return null;
-    return (
+    // Never include [role="combobox"] in comboEl.closest(...) directly because React-Select v5 puts role="combobox"
+    // on the 2px-wide <input class="select__input"> itself, causing closest() to self-match instead of walking up
+    // to .select__control!
+    const wrapper =
       comboEl.closest?.(
-        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [class*="select-module" i], [class*="select-wrapper" i], [role="combobox"]'
-      ) || comboEl
-    );
+        '.ant-select-selector, .rc-select-selector, [class*="select-selector" i], .select__control, [class*="select__control" i], [class*="select-module" i], [class*="select-wrapper" i]'
+      ) ||
+      (comboEl.getAttribute?.('role') === 'combobox'
+        ? comboEl.parentElement?.closest?.('[role="combobox"]')
+        : comboEl.closest?.('[role="combobox"]')) ||
+      comboEl;
+    const rect = wrapper.getBoundingClientRect?.();
+    if (rect && rect.width < 16) {
+      let p = wrapper.parentElement;
+      for (let d = 0; p && d < 5; d += 1, p = p.parentElement) {
+        if (p.tagName === 'FORM' || p === document.body) break;
+        const pr = p.getBoundingClientRect();
+        if (pr.width >= 36 && pr.height >= 20 && pr.height <= 120) return p;
+      }
+    }
+    return wrapper;
   }
 
   async function readComboboxOptionsPreview(comboEl) {
@@ -3357,7 +3491,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
 
     // For 3px-wide React-Select inputs (e.g. Greenhouse input.select__input, width=3px) and Octuple comboboxes:
     // focus via parent .select__control click first if needed, then send CDP hardware text insertion directly to activeElement!
-    if (window === window.top) {
+    if (true) {
       try {
         const wrapperTarget = resolveComboboxClickTarget(comboEl) || targetInp;
         targetInp.focus?.();
@@ -3428,7 +3562,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
       await sleep(40);
       const rect = inp.getBoundingClientRect();
       let cdpOk = false;
-      if (window === window.top && rect.width >= 6 && rect.height >= 6) {
+      if (rect.width >= 6 && rect.height >= 6) {
         const resp = await chrome.runtime
           .sendMessage({
             type: 'CONTENT_CDP_TRUSTED_TYPE',
@@ -5724,7 +5858,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
     }
     if (entry.kind === 'checkbox' && entry.el) {
       const shouldCheck = !/^(false|no|0|unchecked)$/i.test(String(fixedValue).trim());
-      return setCheckboxControlState(entry.el, shouldCheck);
+      return applyCheckboxOrYesNoAnswer(entry.el, shouldCheck, entry.label || '');
     }
     if (entry.kind === 'combobox' && entry.el) {
       return selectCustomComboboxOption(entry.el, fixedValue, entry.label || '');
@@ -6656,12 +6790,10 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
         lookupSavedAnswer(lbl, profile.customAnswers);
       if (savedCb !== null) {
         const shouldCheck = /^(yes|true|checked|1|i agree|agree|i consent)$/i.test(savedCb);
-        setCheckboxControlState(cb, shouldCheck);
+        await applyCheckboxOrYesNoAnswer(cb, shouldCheck, effectiveLabel);
         sessionFilledEls.add(cb);
-        if (shouldCheck) {
-          filledCount += 1;
-          await humanPause(110, 230);
-        }
+        filledCount += 1;
+        await humanPause(110, 230);
         continue;
       }
 
@@ -6758,9 +6890,10 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
             valLower.startsWith('yes') ||
             valLower.includes('agree') ||
             valLower.includes('checked');
-          if (setCheckboxControlState(item.el, shouldCheck)) {
+          const hadYnToggle = Boolean(findYesNoToggleButtonsForCheckbox(item.el));
+          if (await applyCheckboxOrYesNoAnswer(item.el, shouldCheck, item.label)) {
             sessionFilledEls.add(item.el);
-            if (shouldCheck) filledCount += 1;
+            if (shouldCheck || hadYnToggle) filledCount += 1;
             item.filled = true;
             await humanPause(110, 230);
           }
@@ -9477,7 +9610,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
           // across ALL portals (Indeed, Naukri, LinkedIn, Glassdoor). If nothing opened (popup blocked / click
           // missed), follow a plain <a href> in this same tab instead of waiting for the watchdog.
           const externalHref = resolveExternalApplyHref(trigger.el);
-          for (let k = 0; k < 6; k += 1) {
+          for (let k = 0; k < 8; k += 1) {
             await sleep(650);
             if (await checkPopupTabTransferred(application)) {
               return { status: 'awaiting_popup_tab' };
@@ -9496,7 +9629,12 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
               window.location.assign(externalHref);
               return { status: 'navigating_to_form' };
             }
-            if (k === 2 && !externalHref && trigger.el?.isConnected) {
+            // LinkedIn's <button>Apply</button> fetches the external URL asynchronously (~1.5-2.5s) before calling
+            // window.open(); wait until ~3.9s (k === 5) so we never fire a second click that opens duplicate tabs!
+            if (k === 5 && !externalHref && trigger.el?.isConnected) {
+              if (await checkPopupTabTransferred(application)) {
+                return { status: 'awaiting_popup_tab' };
+              }
               await notifyBackgroundExpectingNavigation(application);
               await dispatchTrustedOrHumanClick(trigger.el, 'apply_retry:company_site');
             }
@@ -9828,7 +9966,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
           (m) => {
             if (!m?.required) return false;
             const v = getTaggedControlCurrentValue(m);
-            if (m.kind === 'checkbox') return v !== 'true';
+            if (m.kind === 'checkbox') return v !== 'true' && v !== 'answered_no';
             return !v || /^(select|choose|--|please\s+select|none)$/i.test(v.trim());
           }
         );
@@ -9864,7 +10002,7 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
           const stillEmptyReq = Array.from(activeSubmitMap?.values?.() || []).filter((m) => {
             if (!m?.required) return false;
             const v = getTaggedControlCurrentValue(m);
-            if (m.kind === 'checkbox') return v !== 'true';
+            if (m.kind === 'checkbox') return v !== 'true' && v !== 'answered_no';
             return !v || /^(select|choose|--|please\s+select|none)$/i.test(v.trim());
           });
           if (stillEmptyReq.length > 0) {
@@ -10233,7 +10371,35 @@ if (!window.__ROLEPILOT_CONTENT_V2314__) {
     };
   }
 
+  function isOwnCompanionDashboardPage() {
+    if (typeof document === 'undefined') return false;
+    if (
+      document.getElementById('active-step-workspace') ||
+      document.getElementById('ai-key-prerequisite-panel')
+    ) {
+      return true;
+    }
+    try {
+      if (Object.keys(window).some((k) => k.startsWith('__ROLEPILOT_BRIDGE_READY'))) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    const h = window.location.hostname.toLowerCase();
+    if (
+      (h.endsWith('.cloud.run') || h.endsWith('.run.app') || h === 'localhost') &&
+      /\brolepilot\b/i.test(document.title || '')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async function runAutonomousApplyFlow(profile, application) {
+    if (isOwnCompanionDashboardPage()) {
+      return { status: 'ignored_subframe', notes: 'Skipped web app dashboard tab.' };
+    }
     if (window !== window.top) {
       const subHost = window.location.hostname.toLowerCase();
       const isAtsFrame =

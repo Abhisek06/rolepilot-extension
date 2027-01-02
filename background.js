@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.14';
+const EXTENSION_VERSION = '2.3.15';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -788,6 +788,119 @@ async function captureWatchdogDiagnosticSnapshot(
   }
 }
 
+// Extend watchdog while a worker is actively filling fields / talking to CDP so multi-step forms never die at 115s,
+// capped at 240s total wall-clock time from worker creation so stuck loops still terminate cleanly.
+function noteWorkerProgressHeartbeat(worker) {
+  if (!worker || worker.settled || !worker.watchdogTimer) return;
+  const now = Date.now();
+  if (!worker.startedAt) worker.startedAt = now;
+  if (now - Number(worker.lastHeartbeatResetAt || 0) < 12000) return;
+  const maxDeadline = worker.startedAt + 240000;
+  const remainingCeiling = maxDeadline - now;
+  if (remainingCeiling <= 15000) return;
+  worker.lastHeartbeatResetAt = now;
+  clearTimeout(worker.watchdogTimer);
+  const nextTimeoutMs = Math.min(PER_JOB_WATCHDOG_MS, remainingCeiling);
+  worker.watchdogTimer = setTimeout(() => {
+    if (!worker.settled) {
+      void (async () => {
+        await captureWatchdogDiagnosticSnapshot(
+          worker,
+          'watchdog_timeout',
+          'Timed out after inactivity on career portal.'
+        );
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: `Timed out after ${Math.round((Date.now() - worker.startedAt) / 1000)}s on portal (attempt ${worker.attemptNumber || 1}/${MAX_JOB_APPLY_ATTEMPTS}) — kept 1 tab open for your action & moved on.`,
+          closeTab: false,
+          skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
+        });
+      })();
+    }
+  }, nextTimeoutMs);
+}
+
+// Translate (x, y) from an embedded cross-origin ATS iframe (e.g. MongoDB/Databricks #grnhse_iframe) into top-window
+// viewport coordinates, scrolling the top page first if the target inside a tall iframe is off-screen.
+async function resolveSubframeCdpPoint(tabId, sender, localX, localY) {
+  if (!sender || !sender.frameId || sender.frameId === 0) {
+    return { ok: true, x: localX, y: localY };
+  }
+  if (localX === null || localY === null || localX === undefined || localY === undefined) {
+    return { ok: true, x: null, y: null };
+  }
+  const lx = Number(localX);
+  const ly = Number(localY);
+  if (!Number.isFinite(lx) || !Number.isFinite(ly)) {
+    return { ok: false };
+  }
+  try {
+    const probes = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      args: [String(sender.url || ''), lx, ly],
+      func: (frameUrl, fx, fy) => {
+        const iframes = Array.from(document.querySelectorAll('iframe'));
+        if (iframes.length === 0) return { ok: false };
+        let frameHost = '';
+        let framePath = '';
+        try {
+          const u = new URL(frameUrl);
+          frameHost = u.hostname.toLowerCase();
+          framePath = u.pathname;
+        } catch {
+          // ignore
+        }
+        let best = null;
+        let bestScore = -1;
+        for (const ifr of iframes) {
+          const r = ifr.getBoundingClientRect();
+          if (r.width < 80 || r.height < 60) continue;
+          const src = String(ifr.getAttribute('src') || ifr.src || '');
+          let score = Math.min(40, Math.round((r.width * Math.min(r.height, 1200)) / 20000));
+          if (frameUrl && src === frameUrl) score += 200;
+          else if (frameHost && src.toLowerCase().includes(frameHost)) {
+            score += 100;
+            if (framePath && framePath.length > 1 && src.includes(framePath)) score += 40;
+          } else if (/(greenhouse|grnhse|indeed|ashby|lever|workday|smartrecruiters|icims|workable|bamboohr)/i.test(`${ifr.id} ${ifr.name} ${src}`)) {
+            score += 60;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            best = ifr;
+          }
+        }
+        if (!best) return { ok: false };
+        let rect = best.getBoundingClientRect();
+        const cs = window.getComputedStyle(best);
+        const padL = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+        const padT = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+        let topY = rect.top + padT + fy;
+        let scrolled = false;
+        if (topY < 16 || topY > window.innerHeight - 16) {
+          const deltaY = topY - Math.round(window.innerHeight * 0.48);
+          window.scrollBy({ top: deltaY, behavior: 'instant' });
+          scrolled = true;
+          rect = best.getBoundingClientRect();
+          topY = rect.top + padT + fy;
+        }
+        const topX = rect.left + padL + fx;
+        if (topX < 1 || topY < 1 || topX > window.innerWidth - 1 || topY > window.innerHeight - 1) {
+          return { ok: false, scrolled };
+        }
+        return { ok: true, x: Math.round(topX), y: Math.round(topY), scrolled };
+      },
+    });
+    const res = probes?.[0]?.result;
+    if (res?.ok) {
+      if (res.scrolled) await sleep(65);
+      return { ok: true, x: res.x, y: res.y };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function refreshWorkerWatchdog(worker) {
   if (!worker || worker.settled) return;
   if ((worker.redirectWatchdogResets || 0) >= 2) return;
@@ -930,9 +1043,10 @@ async function finishWorkerAndAdvance(
   }
 }
 
-function triggerAutofillOnWorkerTab(worker, overrideDelayMs = null) {
+function triggerAutofillOnWorkerTab(worker, overrideDelayMs = null, opts = {}) {
   if (!worker || worker.settled || !worker.tabId) return;
   if (worker.triggerTimer) clearTimeout(worker.triggerTimer);
+  const allowInteractiveLoading = Boolean(opts?.allowInteractiveLoading);
 
   const waitMs =
     typeof overrideDelayMs === 'number' && overrideDelayMs >= 0
@@ -946,12 +1060,25 @@ function triggerAutofillOnWorkerTab(worker, overrideDelayMs = null) {
     const sentTabId = worker.tabId;
     try {
       const targetTab = await chrome.tabs.get(sentTabId).catch(() => null);
-      if (!targetTab || targetTab.status === 'loading' || !/^https?:\/\//i.test(targetTab.url || '')) {
+      if (
+        !targetTab ||
+        (!allowInteractiveLoading && targetTab.status === 'loading') ||
+        !/^https?:\/\//i.test(targetTab.url || '')
+      ) {
         // Tab is still navigating or on transient about:blank — onUpdated will fire once the target career site loads!
         return;
       }
 
       const latestState = await getStoredState();
+      if (isRolePilotTabUrl(targetTab.url || '', latestState.appOrigin || DEFAULT_APP_ORIGIN)) {
+        await finishWorkerAndAdvance(worker, {
+          status: 'needs_human_click',
+          notes: 'Skipped web app dashboard URL.',
+          closeTab: false,
+          skipServerUpdate: Boolean(worker.isManualRun && !worker.application?.id),
+        });
+        return;
+      }
       const profile = latestState.profile;
       if (!profile) {
         await finishWorkerAndAdvance(worker, {
@@ -1078,6 +1205,8 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
     redirectWatchdogResets: 0,
     expectingChildTabUntil: 0,
     lastClickAt: 0,
+    startedAt: Date.now(),
+    lastHeartbeatResetAt: 0,
     phaseCount: 0,
     sameUrlRetries: 0,
     lastTriggeredUrl: '',
@@ -1126,6 +1255,30 @@ async function launchWorkerForBucket(bucketKey, job, nextAttemptNum) {
       internalTabCreationsInFlight = Math.max(0, internalTabCreationsInFlight - 1);
     }
     worker.tabId = tab?.id || null;
+    if (worker.tabId) {
+      const createdTabId = worker.tabId;
+      if (tab?.status === 'complete' && /^https?:\/\//i.test(tab.url || '')) {
+        worker.phaseCount = 1;
+        worker.sameUrlRetries = 1;
+        worker.lastTriggeredUrl = normalizeUrlForTabMatch(tab.url);
+        triggerAutofillOnWorkerTab(worker);
+      } else {
+        // Fallback if slow ad/tracking pixels (DoubleClick / Adsrvr on LinkedIn & Databricks) keep tab.status === 'loading'
+        setTimeout(async () => {
+          if (worker.settled || worker.tabId !== createdTabId || worker.lastTriggeredUrl) return;
+          const liveTab = await chrome.tabs.get(createdTabId).catch(() => null);
+          const lUrl = String(liveTab?.url || '');
+          if (!liveTab || !/^https?:\/\//i.test(lUrl) || isGoogleOauthUrl(lUrl) || isIntermediateOauthHopUrl(lUrl)) {
+            return;
+          }
+          worker.currentHost = extractHostKey(lUrl) || worker.currentHost;
+          worker.phaseCount = 1;
+          worker.sameUrlRetries = 1;
+          worker.lastTriggeredUrl = normalizeUrlForTabMatch(lUrl);
+          triggerAutofillOnWorkerTab(worker, 400, { allowInteractiveLoading: true });
+        }, 9000);
+      }
+    }
     if (!worker.tabId) {
       await finishWorkerAndAdvance(worker, {
         status: 'needs_human_click',
@@ -1740,6 +1893,31 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
   }
 
   if (!worker || worker.settled) {
+    // If a launcher tab (e.g. LinkedIn) already opened & transferred a child career tab (e.g. Ashby) within the last
+    // 12s and a second duplicate tab opens from the same launcher, close the duplicate tab immediately.
+    if (newTab.openerTabId) {
+      for (const w of activeWorkers.values()) {
+        if (
+          !w.settled &&
+          w.redirectedFromTabId === newTab.openerTabId &&
+          w.tabId &&
+          w.tabId !== newTab.id &&
+          Date.now() - Number(w.childAdoptedAt || 0) < 12000
+        ) {
+          const dupNorm = initialUrl ? normalizeUrlForTabMatch(initialUrl) : '';
+          const curTab = await chrome.tabs.get(w.tabId).catch(() => null);
+          const curNorm = normalizeUrlForTabMatch(curTab?.url || curTab?.pendingUrl || '');
+          if (!dupNorm || !curNorm || dupNorm === curNorm) {
+            try {
+              await chrome.tabs.remove(newTab.id);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+        }
+      }
+    }
     rememberUnclaimedTab(newTab, initialUrl);
     return;
   }
@@ -1774,6 +1952,7 @@ function adoptChildTabForWorker(worker, newTab, initialUrl) {
     worker.pendingOldTabCloseTimer = null;
   }
   worker.redirectedFromTabId = oldTabId;
+  worker.childAdoptedAt = Date.now();
   worker.tabId = newTab.id;
   worker.expectingChildTabUntil = 0;
   worker.phaseCount = 0;
@@ -1798,7 +1977,7 @@ function adoptChildTabForWorker(worker, newTab, initialUrl) {
       if (worker.settled || worker.tabId !== transferredTabId || worker.lastTriggeredUrl) return;
       try {
         const liveTab = await chrome.tabs.get(transferredTabId);
-        if (liveTab?.status === 'complete' && /^https?:\/\//i.test(liveTab.url || '')) {
+        if (liveTab && /^https?:\/\//i.test(liveTab.url || '')) {
           const lUrl = String(liveTab.url || '');
           if (isGoogleOauthUrl(lUrl) || isIntermediateOauthHopUrl(lUrl)) return;
           const h = extractHostKey(lUrl);
@@ -1806,7 +1985,7 @@ function adoptChildTabForWorker(worker, newTab, initialUrl) {
           worker.phaseCount = 1;
           worker.sameUrlRetries = 1;
           worker.lastTriggeredUrl = normalizeUrlForTabMatch(lUrl);
-          triggerAutofillOnWorkerTab(worker);
+          triggerAutofillOnWorkerTab(worker, 500, { allowInteractiveLoading: true });
         }
       } catch {
         // tab closed or still loading
@@ -3023,12 +3202,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
 
+      if (msg?.type === 'CONTENT_UNTHROTTLED_SLEEP') {
+        const waitMs = Math.max(0, Math.min(15000, Number(msg.ms) || 0));
+        if (sender?.tab?.id) {
+          const w = findWorkerByTabId(sender.tab.id);
+          if (w && !w.settled) noteWorkerProgressHeartbeat(w);
+        }
+        await sleep(waitMs);
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (msg?.type === 'CONTENT_CDP_TRUSTED_CLICK') {
         const tabId = sender?.tab?.id;
         if (!tabId) {
           sendResponse({ ok: false, error: 'Missing sender tabId' });
           return;
         }
+        const w = findWorkerByTabId(tabId);
+        if (w && !w.settled) noteWorkerProgressHeartbeat(w);
         if (chrome.debugger && !attachedDebuggers.has(tabId)) {
           // First attach shows a browser-wide debugging infobar that shrinks the viewport, so coordinates the
           // page probed a moment ago are now shifted. Attach, let layout settle, and ask the page to re-probe.
@@ -3039,7 +3231,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
         }
-        const ok = await performCdpTrustedClick(tabId, msg.x, msg.y, Boolean(msg.doubleClick));
+        const mapped = await resolveSubframeCdpPoint(tabId, sender, msg.x, msg.y);
+        if (!mapped.ok) {
+          sendResponse({ ok: false, error: 'Subframe offscreen or unmapped' });
+          return;
+        }
+        const ok = await performCdpTrustedClick(tabId, mapped.x, mapped.y, Boolean(msg.doubleClick));
         sendResponse({ ok });
         return;
       }
@@ -3050,9 +3247,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: 'Missing sender tabId' });
           return;
         }
+        const w = findWorkerByTabId(tabId);
+        if (w && !w.settled) noteWorkerProgressHeartbeat(w);
+        const mapped = await resolveSubframeCdpPoint(tabId, sender, msg.x, msg.y);
         const ok = await performCdpTrustedType(tabId, {
-          x: msg.x,
-          y: msg.y,
+          x: mapped.ok ? mapped.x : null,
+          y: mapped.ok ? mapped.y : null,
           text: msg.text,
           clearExisting: msg.clearExisting !== false,
           pressEnter: Boolean(msg.pressEnter),
@@ -3152,9 +3352,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (msg?.type === 'POPUP_FILL_ACTIVE_TAB') {
-        const synced = await syncQueueFromServer();
+        const storedBefore = await getStoredState();
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!activeTab?.id) throw new Error('No active tab found');
+        if (
+          !/^https?:\/\//i.test(activeTab.url || '') ||
+          isRolePilotTabUrl(activeTab.url || '', storedBefore.appOrigin || DEFAULT_APP_ORIGIN)
+        ) {
+          throw new Error('Switch to an open job posting or career portal tab first (cannot autofill the dashboard tab).');
+        }
+        const synced = await syncQueueFromServer();
 
         await ensureContentScriptReady(activeTab.id);
         const matchedApp = (synced.queue || []).find((q) => {
@@ -3186,6 +3393,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             redirectWatchdogResets: 0,
             expectingChildTabUntil: 0,
             lastClickAt: 0,
+            startedAt: Date.now(),
+            lastHeartbeatResetAt: 0,
             phaseCount: 1,
             sameUrlRetries: 1,
             lastTriggeredUrl: normalizeUrlForTabMatch(activeTab.url || ''),
