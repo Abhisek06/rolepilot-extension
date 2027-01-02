@@ -1,7 +1,7 @@
-// Companion Content Script v2.3.13
-if (!window.__ROLEPILOT_CONTENT_V2313__) {
-  const CONTENT_SCRIPT_VER = '2.3.13';
-  window.__ROLEPILOT_CONTENT_V2313__ = true;
+// Companion Content Script v2.3.14
+if (!window.__ROLEPILOT_CONTENT_V2314__) {
+  const CONTENT_SCRIPT_VER = '2.3.14';
+  window.__ROLEPILOT_CONTENT_V2314__ = true;
   window.__ROLEPILOT_ACTIVE_CONTENT_VER__ = CONTENT_SCRIPT_VER;
   window.__ROLEPILOT_CONTENT_READY__ = true;
 
@@ -10397,7 +10397,7 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
   }
 
   function scrapeJobListFromPage(scrapeOpts = {}) {
-    const maxOutJobs = Math.max(10, Math.min(80, Number(scrapeOpts.maxOut || 26)));
+    const maxOutJobs = Math.max(10, Math.min(150, Number(scrapeOpts.maxOut || 26)));
     const maxCollectJobs = Math.max(45, maxOutJobs + 20);
     const targetRoleHints = Array.isArray(scrapeOpts.targetRoles)
       ? scrapeOpts.targetRoles.map((r) => String(r || '').trim()).filter((r) => r.length >= 3).slice(0, 12)
@@ -11147,10 +11147,38 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
   }
 
   async function deepScrollAndScrapeJobList(opts = {}) {
-    const maxSteps = Math.max(1, Math.min(18, Number(opts.maxScrollSteps || 5)));
-    const maxOut = Math.max(10, Math.min(90, Number(opts.maxOut || 40)));
-    const idleStepLimit = Math.max(2, Math.min(5, Number(opts.idleStepLimit || 2)));
-    const scrapeOpts = { maxOut: 90, targetRoles: opts.targetRoles || [] };
+    const maxSteps = Math.max(1, Math.min(36, Number(opts.maxScrollSteps || 5)));
+    const maxOut = Math.max(10, Math.min(150, Number(opts.maxOut || 40)));
+    const idleStepLimit = Math.max(2, Math.min(6, Number(opts.idleStepLimit || 2)));
+    // Never give up before this many steps (LinkedIn posts: many early posts have no email/link, so "no new
+    // actionable job" is NOT a reason to stop scrolling).
+    const minSteps = Math.max(0, Math.min(maxSteps, Number(opts.minSteps || 0)));
+    const scrollFactor = Math.max(0.6, Math.min(2.5, Number(opts.scrollFactor || 1)));
+    const scrapeOpts = { maxOut: 150, targetRoles: opts.targetRoles || [] };
+    // Progress = new result cards appeared or the feed grew — measured on ALL cards, not only actionable ones.
+    const seenCardKeys = new Set();
+    const noteNewCards = () => {
+      let fresh = 0;
+      for (const c of document.querySelectorAll(RESULT_CARD_SELECTOR)) {
+        const key =
+          c.getAttribute('data-urn') ||
+          c.getAttribute('data-id') ||
+          c.getAttribute('data-chameleon-result-urn') ||
+          c.getAttribute('data-occludable-job-id') ||
+          c.querySelector('a[href*="/jobs/view/"], a[href*="activity"], a[href*="/posts/"]')?.getAttribute('href') ||
+          (c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!key || seenCardKeys.has(key)) continue;
+        seenCardKeys.add(key);
+        fresh += 1;
+      }
+      return fresh;
+    };
+    const feedHeight = (panes = []) =>
+      Math.max(
+        document.documentElement.scrollHeight || 0,
+        document.body?.scrollHeight || 0,
+        ...panes.map((p) => p.scrollHeight || 0)
+      );
     const merged = new Map();
     let lastResult = null;
     let idleSteps = 0;
@@ -11178,6 +11206,8 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
     await sleep(350);
     lastResult = scrapeJobListFromPage(scrapeOpts);
     mergeJobs(lastResult);
+    noteNewCards();
+    let lastFeedHeight = feedHeight(findScrollableJobPanes());
     if (lastResult?.loginRequired || lastResult?.captchaBlocked || lastResult?.portalErrorPage) {
       return { ...lastResult, scrollSteps: 0 };
     }
@@ -11189,7 +11219,7 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
       // 'instant' (not 'smooth'): smooth scrolling is driven by animation frames, which are paused in
       // background tabs — the old smooth scroll silently never moved LinkedIn post results.
       for (let k = 0; k < subSteps; k += 1) {
-        const dy = Math.round(window.innerHeight * (0.45 + Math.random() * 0.25));
+        const dy = Math.round(window.innerHeight * (0.45 + Math.random() * 0.25) * scrollFactor);
         try {
           window.scrollBy({ top: dy, behavior: 'instant' });
         } catch {
@@ -11199,7 +11229,16 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
           scrollElementBy(document.scrollingElement, dy);
         }
         for (const pane of panes) {
-          scrollElementBy(pane, Math.round(pane.clientHeight * 0.55));
+          scrollElementBy(pane, Math.round(pane.clientHeight * 0.55 * scrollFactor));
+        }
+        // Background tabs skip the rendering loop, so the browser never fires 'scroll' events and LinkedIn's
+        // infinite loader never hears about the new position. Fire them explicitly.
+        try {
+          window.dispatchEvent(new Event('scroll'));
+          document.dispatchEvent(new Event('scroll'));
+          for (const pane of panes) pane.dispatchEvent(new Event('scroll'));
+        } catch {
+          // ignore
         }
         await sleep(260 + Math.floor(Math.random() * 260));
       }
@@ -11228,8 +11267,13 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
       const res = scrapeJobListFromPage(scrapeOpts);
       if (res?.jobs?.length) lastResult = res;
       const added = mergeJobs(res);
-      idleSteps = added === 0 ? idleSteps + 1 : 0;
-      if (idleSteps >= idleStepLimit || merged.size >= maxOut + 20) break;
+      const newCards = noteNewCards();
+      const h = feedHeight(panes);
+      const grew = h > lastFeedHeight + 80;
+      lastFeedHeight = Math.max(lastFeedHeight, h);
+      idleSteps = added === 0 && newCards === 0 && !grew ? idleSteps + 1 : 0;
+      if (merged.size >= maxOut + 20) break;
+      if (idleSteps >= idleStepLimit && stepsRun >= minSteps) break;
     }
 
     try {
@@ -11251,6 +11295,7 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
       portalErrorPage: jobs.length === 0 && Boolean(lastResult?.portalErrorPage),
       scrollSteps: stepsRun,
       expandedPosts,
+      cardsSeen: seenCardKeys.size,
     };
   }
 
@@ -11468,6 +11513,8 @@ if (!window.__ROLEPILOT_CONTENT_V2313__) {
               maxOut: msg.maxOut,
               targetRoles: msg.targetRoles,
               idleStepLimit: msg.idleStepLimit,
+              minSteps: msg.minSteps,
+              scrollFactor: msg.scrollFactor,
             });
             sendResponse(res);
           } catch (err) {

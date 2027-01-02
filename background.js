@@ -1,6 +1,6 @@
 import { DEFAULT_APP_ORIGIN } from './config.js';
 
-const EXTENSION_VERSION = '2.3.13';
+const EXTENSION_VERSION = '2.3.14';
 const MAX_PARALLEL_PORTAL_LANES = 3;
 const MAX_PARALLEL_SCAN_LANES = 4;
 const MAX_CONCURRENT_SCAN_INGEST = 2;
@@ -2194,7 +2194,10 @@ function deriveScanPagePlan(rawUrl = '') {
   const u = String(rawUrl || '').toLowerCase();
   // LinkedIn posts have no URL pagination, so they get a much deeper infinite scroll (and tolerate 3 idle steps while
   // LinkedIn lazy-loads the next batch) instead of stopping after the first screen.
-  if (u.includes('linkedin.com/search/results/content')) return { maxPages: 1, scrollSteps: 16, maxOut: 80, idleStepLimit: 3 };
+  // Idle = no new post cards AND the feed stopped growing (not "no new email posts"), with a floor of 12 steps.
+  if (u.includes('linkedin.com/search/results/content') || /linkedin\.com\/feed\/?(\?|$)/.test(u)) {
+    return { maxPages: 1, scrollSteps: 32, maxOut: 140, idleStepLimit: 4, minSteps: 12, scrollFactor: 1.5 };
+  }
   if (u.includes('linkedin.com/jobs/search')) return { maxPages: 3, scrollSteps: 8, maxOut: 40, idleStepLimit: 2 };
   if (u.includes('naukri.com')) return { maxPages: 3, scrollSteps: 4, maxOut: 30, idleStepLimit: 2 };
   if (u.includes('indeed.com')) return { maxPages: 3, scrollSteps: 4, maxOut: 30, idleStepLimit: 2 };
@@ -2465,6 +2468,8 @@ async function runBackgroundPortalAutoScan(explicitPortals = null) {
         maxScrollSteps: plan.scrollSteps,
         maxOut: plan.maxOut,
         idleStepLimit: plan.idleStepLimit,
+        minSteps: plan.minSteps || 0,
+        scrollFactor: plan.scrollFactor || 1,
         targetRoles: scanTargetRoles,
       });
     } catch {
